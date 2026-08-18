@@ -50,7 +50,8 @@ holder declines. That gap is real work and it is **not** fleetix's job.
 - **Not an orchestrator.** No routing, no scheduling beyond a timer, no
   supervision beyond systemd. Nothing here decides which agent does what.
 - **Not the commitment layer.** Obligations, deadlines, declines and
-  accountability belong to a coordination service that does not exist yet.
+  accountability belong to [docket](../docket), which is where the protocol an
+  agent speaks is defined too.
 - **Not dependent on Wild PC.** Wild PC is a tool for authoring and running your
   own software; agents that were Wild PC jobs *leave* that system when they get
   their own uid, because a systemd user unit cannot set `User=`.
@@ -61,7 +62,7 @@ holder declines. That gap is real work and it is **not** fleetix's job.
 |---|---|
 | `principals.yaml` | the registry — every principal ever allocated, including retired ones |
 | `docs/uid-policy.md` | why uids are never reused, and the allocation rule |
-| `docs/contract.md` | what an agent listens to; why `~/agent` is the principal's own |
+| `docs/contract.md` | what a principal may assume; why `~/agent` is its own |
 | `bin/fleetix-provision` | give a principal a uid, a home and a user manager |
 | `bin/fleetix-deprovision` | take it away, without freeing the uid |
 | `agent/reference.sh` | an agent that works. Not the required one. |
