@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Give a fleetix principal its own uid, home, credentials and systemd user manager.
+#
+#   bin/fleetix-provision <name> <uid> <token-secret> [extra-secret ...]
+#   WORKSPACE_SRC=/home/payne/agents/planner bin/fleetix-provision planner 40002 \
+#       AGENT_PLANNER_TOKEN ANTHROPIC_API_KEY
+#
+# Extra secrets are wildpc secret names; each is written into the principal's own
+# env file under its own name. A principal holds its own credentials — never a
+# copy of the operator's, and never a shared one.
+#
+# Idempotent. Reverse with bin/fleetix-deprovision, which does NOT free the uid.
+# Read docs/uid-policy.md first: take the uid from principals.yaml `next_uid` and
+# bump it in the same commit as running this, or the rule is not being kept.
+set -euo pipefail
+
+NAME="${1:?usage: fleetix-provision <name> <uid> <token-secret> [extra-secret ...]}"
+WANT_UID="${2:?uid required — take it from principals.yaml next_uid}"
+SECRET="${3:?name of the wildpc secret holding the worker token for this principal}"
+shift 3
+EXTRA=("$@")
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FLEET_GID=40000
+SHARED=/srv/fleet
+HOME_DIR="/home/$NAME"
+
+(( WANT_UID >= 40000 && WANT_UID <= 40999 )) \
+  || { echo "uid $WANT_UID is outside the fleetix range (docs/uid-policy.md)" >&2; exit 1; }
+# Anchored on the key: a bare `uid:` entry, never `next_uid:`.
+if grep -qE "^[[:space:]]+uid: $WANT_UID\b" "$REPO/principals.yaml" && ! id "$NAME" >/dev/null 2>&1; then
+  echo "uid $WANT_UID is already recorded in principals.yaml for another principal." >&2
+  echo "uids are never reused. Take the next one." >&2; exit 1
+fi
+
+say() { printf '\n== %s\n' "$*"; }
+
+say "shared parts -> $SHARED  (a 0700 home is unreachable from another uid)"
+getent group fleet >/dev/null || sudo groupadd -g "$FLEET_GID" fleet
+sudo install -d -o root -g fleet -m 0755 "$SHARED" "$SHARED/bin"
+sudo install -o root -g fleet -m 0755 "$REPO/agent/reference.sh" "$SHARED/reference-agent"
+# Self-contained binaries; a symlink cannot resolve through a 0700 parent.
+for rt in /home/payne/.opencode/bin/opencode /home/payne/.local/bin/claude; do
+  [ -x "$rt" ] || continue
+  [ -x "$SHARED/bin/$(basename "$rt")" ] \
+    || sudo install -o root -g fleet -m 0755 "$rt" "$SHARED/bin/$(basename "$rt")"
+done
+
+say "principal $NAME (uid $WANT_UID, never reused)"
+if id "$NAME" >/dev/null 2>&1; then
+  echo "exists as uid $(id -u "$NAME") — leaving the account alone"
+else
+  # No colon in the comment: useradd rejects it.
+  sudo useradd -u "$WANT_UID" -g fleet -m -d "$HOME_DIR" -s /bin/bash \
+    -c "Fleetix principal ${NAME}" "$NAME"
+fi
+sudo chmod 0700 "$HOME_DIR"          # other principals must not read this one
+sudo loginctl enable-linger "$NAME"  # gives it its own `systemctl --user`
+
+say "credentials — its own file, 0600, owned by it"
+sudo install -d -o "$NAME" -g fleet -m 0700 "$HOME_DIR/.config/fleet"
+{ printf 'WILD_LIFE_WORKER_TOKEN=%s\n' "$(wildpc secret get "$SECRET")"
+  for s in "${EXTRA[@]}"; do printf '%s=%s\n' "$s" "$(wildpc secret get "$s")"; done
+} | sudo tee "$HOME_DIR/.config/fleet/env" >/dev/null
+sudo chown "$NAME:fleet" "$HOME_DIR/.config/fleet/env"
+sudo chmod 0600 "$HOME_DIR/.config/fleet/env"
+echo "  wrote $(( 1 + ${#EXTRA[@]} )) credential(s): WILD_LIFE_WORKER_TOKEN ${EXTRA[*]:-}"
+
+say "workspace -> $HOME_DIR/workspace"
+if [ -n "${WORKSPACE_SRC:-}" ] && [ ! -e "$HOME_DIR/workspace" ]; then
+  sudo cp -a "$WORKSPACE_SRC" "$HOME_DIR/workspace"
+  sudo rm -f "$HOME_DIR/workspace/.lock"
+else
+  sudo install -d "$HOME_DIR/workspace"
+fi
+sudo chown -R "$NAME:fleet" "$HOME_DIR/workspace"
+sudo chmod -R go-rwx "$HOME_DIR/workspace"
+
+say "the agent — this principal's own; what runs is decided here, not by the unit"
+if ! sudo test -e "$HOME_DIR/agent"; then
+  sudo tee "$HOME_DIR/agent" >/dev/null <<A
+#!/usr/bin/env bash
+# The agent for ${NAME}.
+#
+# fleetix says what work arrives and how it is reported (docs/contract.md).
+# *This file* decides what actually runs — which is why the runtime is chosen
+# here and not in the systemd unit. Substituting opencode for claude-code, pi, or
+# anything else is an edit to this file, touching nothing shared.
+export AGENT_RUNTIME=claude
+export AGENT_MODEL=sonnet
+exec $SHARED/reference-agent $NAME
+A
+  sudo chown "$NAME:fleet" "$HOME_DIR/agent"
+  sudo chmod 0700 "$HOME_DIR/agent"
+  echo "  wrote a default agent — edit $HOME_DIR/agent to change the runtime"
+else
+  echo "  $HOME_DIR/agent exists — left alone (it is the principal's, not ours)"
+fi
+
+say "its own systemd user manager"
+sudo install -d -o "$NAME" -g fleet -m 0700 "$HOME_DIR/.config/systemd/user"
+# Contract-level environment ONLY. Nothing here may decide what runs.
+sudo tee "$HOME_DIR/.config/systemd/user/fleet-agent.service" >/dev/null <<UNIT
+[Unit]
+Description=Fleetix principal ${NAME} — poll the queue, run when there is work
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/fleet/env
+Environment=AGENT_DIR=%h/workspace
+Environment=WILD_LIFE_API_URL=http://localhost:9005
+ExecStart=%h/agent
+NoNewPrivileges=true
+PrivateTmp=true
+UNIT
+sudo tee "$HOME_DIR/.config/systemd/user/fleet-agent.timer" >/dev/null <<'UNIT'
+[Unit]
+Description=Fleetix principal tick
+
+[Timer]
+OnCalendar=*:0/1
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+UNIT
+sudo chown -R "$NAME:fleet" "$HOME_DIR/.config/systemd"
+
+say "stop any payne-side job first — two runners would both claim the same queue"
+systemctl --user disable --now "wildpc-agent-$NAME-job.timer" 2>/dev/null || true
+
+say "start under its own uid"
+RD="/run/user/$(id -u "$NAME")"
+sudo -u "$NAME" XDG_RUNTIME_DIR="$RD" systemctl --user daemon-reload
+sudo -u "$NAME" XDG_RUNTIME_DIR="$RD" systemctl --user enable --now fleet-agent.timer
+
+say "verify"
+echo "  $(id "$NAME")"
+for p in /home/payne /home/payne/.wildpc/secrets /data; do
+  sudo -u "$NAME" test -r "$p" 2>/dev/null \
+    && echo "  !! READABLE $p — isolation is nominal" || echo "  ok denied  $p"
+done
+cat <<NEXT
+
+Next:
+  1. Watch a tick:  sudo journalctl _UID=$WANT_UID -f
+  2. Delete ~/.wildpc/deployments/jobs/agent-$NAME.yaml so the credential
+     exists in exactly one place.
+  3. Record uid $WANT_UID and today's date in principals.yaml, and bump next_uid.
+NEXT
