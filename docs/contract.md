@@ -58,6 +58,12 @@ comment.
 
 ## What it listens to
 
-Not fleetix's business. An agent takes on work and reports what became of it
-over the protocol in [docket](../../docket/docs/protocol.md) — fleetix neither
-defines it nor implements it, and never learns what any of the work was.
+Not fleetix's business. An agent is offered work, accepts or declines it, and
+reports what became of it over the protocol in
+[docket](../../docket/docs/protocol.md) — fleetix neither defines it nor
+implements it, and never learns what any of the work was.
+
+What fleetix *does* provide is the thing that makes it trustworthy: the agent
+reaches docket over `/run/docket/docket.sock`, and the kernel tells docket which
+uid connected. **No credential is presented.** An agent cannot claim to be
+another agent, and there is no token to lose.

@@ -15,7 +15,8 @@ principals:
     uid: 40001
     valid_from: 2026-08-17
     valid_to: null
-    agent: reference.sh (opencode, litellm/auto)
+    agent: reference.sh (opencode, litellm/auto) — answers its docket inbox
+    docket_identity: registered (uid -> party)
     credentials: [AGENT_RESEARCHER_TOKEN]
     notes: >
       First principal given its own uid. Needs no filesystem beyond its own
@@ -26,7 +27,8 @@ principals:
     uid: 40002
     valid_from: 2026-08-17
     valid_to: null
-    agent: reference.sh (claude, sonnet)
+    agent: reference.sh (claude, sonnet) — answers its docket inbox
+    docket_identity: registered (uid -> party)
     credentials: [AGENT_PLANNER_TOKEN, ANTHROPIC_API_KEY]
     notes: >
       Needed a second credential researcher did not: the claude CLI authenticates
@@ -40,7 +42,8 @@ principals:
     uid: 40003
     valid_from: 2026-08-18
     valid_to: null
-    agent: coder.sh (claude, sonnet)
+    agent: coder.sh (claude, sonnet) — answers its docket inbox
+    docket_identity: registered (uid -> party)
     credentials: [AGENT_CODER_TOKEN, ANTHROPIC_API_KEY, GITHUB_TOKEN]
     notes: >
       The first principal not to run the reference agent. It cannot reach the

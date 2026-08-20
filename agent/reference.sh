@@ -106,7 +106,11 @@ while read -r row; do
                # that changes nothing and exits 0 is the S44 failure exactly, and
                # the whole point of a shared record is that it is where silence
                # becomes visible.
-               why="$(tail -c 400 "$LOG" 2>/dev/null | tr -d '\000' | tail -c 200)"
+               # The runtime's own summary, not a slice of its JSON. A report
+               # made of 200 random characters is barely better than silence,
+               # which is the thing this line exists to avoid.
+               why="$(jq -r '.result // .error // empty' "$LOG" 2>/dev/null | head -c 240)"
+               [ -z "$why" ] && why="$(tail -c 240 "$LOG" 2>/dev/null | tr -d '\000')"
                dk_move "$eid" update "run finished without completing the task (status $st): ${why:-no output}" >/dev/null
                echo "$(ts) $NAME $eid not finished (status $st) — left accepted, reported" ;;
   esac
