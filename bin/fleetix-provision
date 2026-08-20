@@ -14,6 +14,8 @@
 # bump it in the same commit as running this, or the rule is not being kept.
 set -euo pipefail
 
+# PARTY_PERSON_ID is the wild-life Person this principal acts as; without it the
+# docket registration is skipped and the principal falls back to a bearer token.
 NAME="${1:?usage: fleetix-provision <name> <uid> <token-secret> [extra-secret ...]}"
 WANT_UID="${2:?uid required — take it from principals.yaml next_uid}"
 SECRET="${3:?name of the wildpc secret holding the worker token for this principal}"
@@ -39,6 +41,9 @@ say "shared parts -> $SHARED  (a 0700 home is unreachable from another uid)"
 getent group fleet >/dev/null || sudo groupadd -g "$FLEET_GID" fleet
 sudo install -d -o root -g fleet -m 0755 "$SHARED" "$SHARED/bin"
 sudo install -o root -g fleet -m 0755 "$REPO/agent/reference.sh" "$SHARED/reference-agent"
+sudo install -o root -g fleet -m 0755 "$REPO/agent/coder.sh" "$SHARED/coder-agent"
+# Sourced by both; they look for it beside themselves.
+sudo install -o root -g fleet -m 0644 "$REPO/agent/docket.sh" "$SHARED/docket.sh"
 # Self-contained binaries; a symlink cannot resolve through a 0700 parent.
 for rt in /home/payne/.opencode/bin/opencode /home/payne/.local/bin/claude; do
   [ -x "$rt" ] || continue
@@ -125,6 +130,24 @@ AccuracySec=10s
 WantedBy=timers.target
 UNIT
 sudo chown -R "$NAME:fleet" "$HOME_DIR/.config/systemd"
+
+say "tell docket which party this uid is"
+# Best-effort: fleetix does not depend on docket, and a principal that cannot be
+# registered still runs -- it simply has no identity docket will vouch for, and
+# must present a token like anything off-box.
+if [ -n "${DOCKET_URL:-http://127.0.0.1:9006}" ] && command -v wildpc >/dev/null; then
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    "${DOCKET_URL:-http://127.0.0.1:9006}/identities/$WANT_UID" \
+    -H "Authorization: Bearer $(wildpc secret get DOCKET_TOKEN 2>/dev/null)" \
+    -H 'Content-Type: application/json' \
+    -d "{\"uid\":$WANT_UID,\"party\":\"wild-life:person:${PARTY_PERSON_ID:-}\",\"label\":\"$NAME\"}" \
+    2>/dev/null || echo 000)
+  case "$code" in
+    200) echo "  registered with docket as wild-life:person:${PARTY_PERSON_ID:-}" ;;
+    000) echo "  docket unreachable — principal will need a token instead" ;;
+    *)   echo "  docket refused the registration ($code) — set PARTY_PERSON_ID and re-run" ;;
+  esac
+fi
 
 say "stop any payne-side job first — two runners would both claim the same queue"
 systemctl --user disable --now "wildpc-agent-$NAME-job.timer" 2>/dev/null || true

@@ -7,6 +7,9 @@
 # repos directory and no allowlist file — what it may touch is decided by the
 # scope of GITHUB_TOKEN, which the remote enforces. See docs/contract.md.
 #
+# Work arrives as a docket offer it accepted, never as a task it found in a
+# queue. See agent/reference.sh for why that distinction stopped being academic.
+#
 # Env (unit + ~/.config/fleet/env):
 #   AGENT_DIR             this principal's workspace
 #   WILD_LIFE_API_URL     the queue
@@ -26,6 +29,9 @@ TOKEN="${WILD_LIFE_WORKER_TOKEN:?worker token missing}"
 OWNER="${AGENT_GIT_OWNER:-payneio}"
 MODEL="${AGENT_MODEL:-sonnet}"
 
+# shellcheck source=agent/docket.sh
+. "$(dirname "${BASH_SOURCE[0]}")/docket.sh"
+
 mkdir -p "$DIR/logs" "$DIR/scratch"
 ts() { date -Is; }
 api() { curl -s -H "Authorization: Bearer $TOKEN" "$@"; }
@@ -34,17 +40,26 @@ api() { curl -s -H "Authorization: Bearer $TOKEN" "$@"; }
 exec 9>"$DIR/.lock"
 if ! flock -n 9; then echo "$(ts) $NAME busy, skip"; exit 0; fi
 
-tasks_json="$(api "$API/tasks/mine")" || tasks_json='[]'
-n="$(printf '%s' "$tasks_json" | jq 'length' 2>/dev/null || echo 0)"
-if [ "$n" -eq 0 ]; then echo "$(ts) $NAME idle (0 tasks)"; exit 0; fi
+ME="$(dk_me)"
+if [ -z "$ME" ]; then
+  echo "$(ts) $NAME cannot reach docket at $DOCKET_SOCK — doing nothing" >&2; exit 1
+fi
+open="$(dk_open "$ME")"; [ -z "$open" ] && open='[]'
 
-TID=""
-while read -r t; do
-  [ -z "$t" ] && continue
-  code="$(api -o /dev/null -w '%{http_code}' -X POST "$API/tasks/$t/claim")"
-  if [ "$code" = "200" ]; then TID="$t"; break; fi
-done < <(printf '%s' "$tasks_json" | jq -r '.[].id')
-if [ -z "$TID" ]; then echo "$(ts) $NAME nothing to claim (held by others)"; exit 0; fi
+# Accept one offer. Accepting is a promise this agent makes for itself.
+while read -r eid; do
+  [ -z "$eid" ] && continue
+  [ "$(dk_move "$eid" accept "picked up by $NAME")" = "200" ] && break
+done < <(printf '%s' "$open" | jq -r '.[] | select(.state=="offered" and .your_role=="delegate") | .id')
+
+ENTRY="$(dk_open "$ME" | jq -c '[.[] | select(.state=="accepted" and .your_role=="delegate")] | .[0] // empty')"
+if [ -z "$ENTRY" ]; then echo "$(ts) $NAME idle (nothing accepted)"; exit 0; fi
+EID="$(printf '%s' "$ENTRY" | jq -r '.id')"
+TID="$(dk_task_id "$(printf '%s' "$ENTRY" | jq -r '.subject')")"
+if [ -z "$TID" ]; then
+  dk_move "$EID" decline "this agent only works wild-life tasks" >/dev/null
+  echo "$(ts) $NAME declined $EID (subject is not a task)"; exit 0
+fi
 
 bookkeep() {  # <status> <notes>
   api -o /dev/null -X PATCH "$API/tasks/$TID" -H 'Content-Type: application/json' \
@@ -118,22 +133,27 @@ made="$(git -C "$CLONE" rev-list --count "$BASE..HEAD" 2>/dev/null || echo 0)"
 if [ "${made:-0}" -gt 0 ]; then
   if gitc -C "$CLONE" push --quiet origin "HEAD:refs/heads/$BRANCH" 2>>"$LOG"; then
     bookkeep completed "Pushed ${made} commit(s) to branch ${BRANCH} on ${SLUG}. Review with: git fetch origin ${BRANCH}"
-    echo "$(ts) $NAME task $TID -> completed ($BRANCH pushed)"
+    dk_move "$EID" deliver "branch ${BRANCH} on ${SLUG}, ${made} commit(s)" >/dev/null
+    echo "$(ts) $NAME task $TID -> delivered ($BRANCH pushed)"
   else
     bookkeep waiting "Made ${made} commit(s) but the push to ${SLUG} failed — GITHUB_TOKEN may lack write scope for this repo."
     raise_req "Coder: push rejected on '$SLUG'" "Work for '$title' is committed locally but could not be pushed. The clone is discarded; the work is lost unless the credential is fixed and the task re-run."
+    dk_move "$EID" update "push failed; still mine" >/dev/null
     echo "$(ts) $NAME task $TID -> waiting (push failed)"
   fi
 elif [ -f "$CLONE/BLOCKED.md" ]; then
   blk="$(head -c 600 "$CLONE/BLOCKED.md")"
   bookkeep waiting "Blocked: ${blk}"
   raise_req "Coder blocked: ${title}" "${blk}"
+  dk_move "$EID" update "blocked; raised a Request" >/dev/null
   echo "$(ts) $NAME task $TID -> waiting (blocked; raised a Request)"
 elif [ -n "$(git -C "$CLONE" status --porcelain 2>/dev/null)" ]; then
   bookkeep waiting "Changes were made but never committed, so nothing could be pushed — needs review."
+  dk_move "$EID" update "changes made but not committed" >/dev/null
   echo "$(ts) $NAME task $TID -> waiting (uncommitted)"
 else
   bookkeep waiting "Coder run produced nothing — needs review."
+  dk_move "$EID" update "run produced nothing" >/dev/null
   echo "$(ts) $NAME task $TID -> waiting (no output)"
 fi
 
