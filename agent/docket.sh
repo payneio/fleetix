@@ -25,3 +25,32 @@ dk_move() {
 
 #: The wild-life task id behind an entry's subject, or empty if it is not one.
 dk_task_id() { printf '%s' "$1" | sed -n 's/^wild-life:task:\(.*\)$/\1/p'; }
+
+#: Ask somebody something. `dk_ask <subject> <delegate> <terms> [label]`
+#
+# An agent that needs a decision opens an entry with itself as requester and the
+# person who asked it as delegate. That is the same loop in the other direction:
+# asking a question is offering an intention to answer one, and a question you
+# have not answered is something you owe. It replaces a separate Request table
+# that could say who was asked but not whether they ever agreed to answer.
+dk_ask() {
+  dk -o /dev/null -w '%{http_code}' -X POST http://d/entries \
+    -d "$(jq -n --arg s "$1" --arg d "$2" --arg t "$3" --arg l "${4:-}" \
+          '{subject:$s, delegate:$d, terms:$t} + (if $l=="" then {} else {subject_label:$l} end)')"
+}
+
+#: Of my open entries, the ones it is my turn to act on.
+#
+# After reporting a blocker the ball is in the other party's court, and acting
+# again before they answer is not diligence -- it is a loop. This was learned the
+# expensive way twice: first an agent re-claimed a queued task every minute, then
+# it re-ran an accepted one every minute and posted an update each time, six
+# model calls in six minutes to say the same thing.
+#
+# The rule is the conversation's own: skip anything whose most recent move was my
+# own `update`. When they move, it is mine again.
+dk_my_turn() {  # <entries-json> <me> <state>
+  printf '%s' "$1" | jq -c --arg me "$2" --arg st "$3" \
+    '[.[] | select(.state==$st and .your_role=="delegate")
+          | select(((.moves|last).by != $me) or ((.moves|last).move != "update"))]'
+}

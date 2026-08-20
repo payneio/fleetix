@@ -40,7 +40,7 @@ fi
 open="$(dk_open "$ME")"
 [ -z "$open" ] && open='[]'
 offered="$(printf '%s' "$open" | jq -c '[.[] | select(.state=="offered" and .your_role=="delegate")]')"
-accepted="$(printf '%s' "$open" | jq -c '[.[] | select(.state=="accepted" and .your_role=="delegate")]')"
+accepted="$(dk_my_turn "$open" "$ME" accepted)"
 n_off="$(printf '%s' "$offered" | jq 'length')"
 n_acc="$(printf '%s' "$accepted" | jq 'length')"
 
@@ -58,7 +58,7 @@ work="$(printf '%s' "$open" | jq -c "[.[] | select(.your_role==\"delegate\")]")"
 [ "$taken" = 0 ] && [ "$n_acc" = 0 ] && { echo "$(ts) $NAME idle ($n_off offered, 0 accepted)"; exit 0; }
 
 # Re-read: what we just accepted is now ours to do.
-accepted="$(dk_open "$ME" | jq -c '[.[] | select(.state=="accepted" and .your_role=="delegate")]')"
+accepted="$(dk_my_turn "$(dk_open "$ME")" "$ME" accepted)"
 ids="$(printf '%s' "$accepted" | jq -r '[.[].subject] | map(sub("^wild-life:task:";"")) | join(",")')"
 [ -z "$ids" ] && { echo "$(ts) $NAME nothing accepted to work"; exit 0; }
 
@@ -100,8 +100,16 @@ while read -r row; do
   case "$st" in
     completed) dk_move "$eid" deliver "task marked $st" >/dev/null
                echo "$(ts) $NAME delivered $eid" ;;
-    waiting)   dk_move "$eid" update "waiting on input — see the task's notes" >/dev/null
-               echo "$(ts) $NAME $eid still waiting on input — left accepted" ;;
+    waiting)   # Blocked on a decision. Ask the party who asked us -- a question
+               # is an entry in the other direction, and it stays outstanding
+               # until they answer, which is the whole point of asking in the
+               # register rather than in a note nobody is accountable for.
+               who="$(printf '%s' "$row" | jq -r '.requester')"
+               note="$(wl "$API/tasks/$tid" | jq -r '.notes // "" ' | head -c 400)"
+               lbl="$(printf '%s' "$row" | jq -r '.subject_label // empty')"
+               dk_ask "wild-life:task:$tid" "$who" "${note:-Blocked; needs a decision.}" "$lbl" >/dev/null
+               dk_move "$eid" update "blocked — asked $who" >/dev/null
+               echo "$(ts) $NAME $eid blocked; asked $who" ;;
     *)         # Say so *in the register*, not only in a log nobody reads. A run
                # that changes nothing and exits 0 is the S44 failure exactly, and
                # the whole point of a shared record is that it is where silence

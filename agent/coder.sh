@@ -52,7 +52,7 @@ while read -r eid; do
   [ "$(dk_move "$eid" accept "picked up by $NAME")" = "200" ] && break
 done < <(printf '%s' "$open" | jq -r '.[] | select(.state=="offered" and .your_role=="delegate") | .id')
 
-ENTRY="$(dk_open "$ME" | jq -c '[.[] | select(.state=="accepted" and .your_role=="delegate")] | .[0] // empty')"
+ENTRY="$(dk_my_turn "$(dk_open "$ME")" "$ME" accepted | jq -c '.[0] // empty')"
 if [ -z "$ENTRY" ]; then echo "$(ts) $NAME idle (nothing accepted)"; exit 0; fi
 EID="$(printf '%s' "$ENTRY" | jq -r '.id')"
 TID="$(dk_task_id "$(printf '%s' "$ENTRY" | jq -r '.subject')")"
@@ -65,10 +65,14 @@ bookkeep() {  # <status> <notes>
   api -o /dev/null -X PATCH "$API/tasks/$TID" -H 'Content-Type: application/json' \
     -d "$(jq -n --arg s "$1" --arg n "$2" '{status:$s,notes:$n}')"
 }
+# Ask the party who asked us. A question is an entry in the other direction --
+# see dk_ask. There is no separate Request: a question you have not answered is
+# something you owe, and that is what the register is for.
 raise_req() {  # <subject> <body>
-  api -o /dev/null -X POST "$API/requests" -H 'Content-Type: application/json' \
-    -d "$(jq -n --arg s "$1" --arg b "$2" --arg e "$TID" \
-          '{subject:$s,body:$b,kind:"input",entity_type:"task",entity_id:$e}')"
+  who="$(printf '%s' "$ENTRY" | jq -r '.requester')"
+  dk_ask "wild-life:task:$TID" "$who" "$1
+
+$2" "$(printf '%s' "$ENTRY" | jq -r '.subject_label // empty')" >/dev/null
 }
 
 task_json="$(api "$API/tasks/$TID")"
