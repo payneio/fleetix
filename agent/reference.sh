@@ -7,7 +7,7 @@
 # meant an agent began a brief it had never agreed to while the register still
 # read `offered`.
 #
-# Identity is not presented, it is observed: the connection to $DOCKET_SOCK
+# Identity is a credential this agent holds: the token at $DK_CRED
 # carries this process's uid and docket resolves it. See fleetix/docs/contract.md.
 #
 # `set -e` is intentionally NOT used (lots of conditionals).
@@ -31,9 +31,10 @@ wl() { curl -s -H "Authorization: Bearer $TOKEN" "$@"; }
 exec 9>"$DIR/.lock"
 if ! flock -n 9; then echo "$(ts) $NAME busy, skip"; exit 0; fi
 
+dk_enrol || exit 1
 ME="$(dk_me)"
 if [ -z "$ME" ]; then
-  echo "$(ts) $NAME cannot reach docket at $DOCKET_SOCK — doing nothing" >&2
+  echo "$(ts) $NAME cannot reach docket at $DOCKET_URL — doing nothing" >&2
   exit 1
 fi
 

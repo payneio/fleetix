@@ -1,25 +1,56 @@
 # Docket helpers, sourced by an agent.
 #
-# An agent reads its own inbox and answers it. Note what is *not* here: no token
-# is presented anywhere. The socket is the credential -- the kernel tells docket
-# which uid connected and docket looks up which party that is. An agent cannot
-# claim to be another agent, and losing a token is not a way in.
+# An agent reads its own inbox and answers it, over HTTP, holding a credential
+# that names it. This used to be a unix socket with no credential at all: the
+# kernel told docket which uid had connected and that was that. Docket dropped
+# peer credentials because they needed unix accounts to exist, worked on one
+# machine only, and decided nothing -- no rule ever consulted the flag they set.
 #
-# Everything is over $DOCKET_SOCK. If it is unreachable the agent does nothing
-# and says so; it must never fall back to guessing what it was asked to do.
+# What that costs is worth being clear about rather than discovering. The token
+# in $DK_CRED is now the whole of this agent's identity: anything that can read
+# that file can be this agent, from anywhere that can reach the register, until
+# somebody revokes it. It is mode 600 in a mode 700 directory and it is the thing
+# to protect on this box.
+#
+# If docket is unreachable the agent does nothing and says so; it must never fall
+# back to guessing what it was asked to do.
 
-: "${DOCKET_SOCK:=/run/docket/docket.sock}"
+: "${DOCKET_URL:=http://127.0.0.1:9006}"
+: "${DOCKET_HOME:=$HOME/.docket}"
+: "${DK_CRED:=$DOCKET_HOME/credential}"
+#: Where provisioning leaves a single-use ticket. Spent on first run and deleted.
+: "${DK_TICKET:=$DOCKET_HOME/ticket}"
 
-dk() { curl -s --unix-socket "$DOCKET_SOCK" -H 'Content-Type: application/json' "$@"; }
+dk() { curl -s -H "Authorization: Bearer $(cat "$DK_CRED" 2>/dev/null)" \
+            -H 'Content-Type: application/json' "$@"; }
 
-dk_me() { dk http://d/me | jq -r '.party // empty'; }
+#: Trade the ticket for a credential, once, on first run.
+#
+# This is the only moment a long-lived secret exists anywhere but here: docket
+# mints it, we write it, and the ticket -- which was short-lived and single-use --
+# is deleted. Nothing has to carry a durable credential onto this machine.
+dk_enrol() {
+  [ -s "$DK_CRED" ] && return 0
+  [ -s "$DK_TICKET" ] || { echo "$(ts) $NAME has neither a credential nor a ticket" >&2; return 1; }
+  mkdir -p "$DOCKET_HOME" && chmod 700 "$DOCKET_HOME"
+  out="$(curl -s -X POST "$DOCKET_URL/enrol" \
+         -H "Authorization: Bearer $(cat "$DK_TICKET")" -H 'Content-Type: application/json' \
+         -d "$(jq -n --arg l "$NAME on $(hostname -s)" '{label:$l}')")"
+  tok="$(printf '%s' "$out" | jq -r '.token // empty')"
+  [ -n "$tok" ] || { echo "$(ts) $NAME could not enrol: $out" >&2; return 1; }
+  ( umask 077; printf '%s' "$tok" > "$DK_CRED" )
+  rm -f "$DK_TICKET"
+  echo "$(ts) $NAME enrolled as $(printf '%s' "$out" | jq -r .party)" >&2
+}
+
+dk_me() { dk "$DOCKET_URL/me" | jq -r '.party // empty'; }
 
 #: Entries where I am a party and the conversation is still open.
-dk_open() { dk "http://d/entries?party=$(printf %s "$1" | jq -sRr @uri)&open_only=true"; }
+dk_open() { dk "$DOCKET_URL/entries?party=$(printf %s "$1" | jq -sRr @uri)&open_only=true"; }
 
 #: One move. `dk_move <entry-id> <move> [note]`
 dk_move() {
-  dk -o /dev/null -w '%{http_code}' -X POST "http://d/entries/$1/moves" \
+  dk -o /dev/null -w '%{http_code}' -X POST "$DOCKET_URL/entries/$1/moves" \
      -d "$(jq -n --arg m "$2" --arg n "${3:-}" '{move:$m, note:($n|select(.!=""))}')"
 }
 
@@ -36,7 +67,7 @@ dk_task_id() { printf '%s' "$1" | sed -n 's/^wild-life:task:\(.*\)$/\1/p'; }
 #
 # Prints the new entry's id, so the caller can say which work is waiting on it.
 dk_ask() {
-  dk -X POST http://d/entries \
+  dk -X POST $DOCKET_URL/entries \
     -d "$(jq -n --arg s "$1" --arg d "$2" --arg t "$3" --arg l "${4:-}" \
           '{subject:$s, delegate:$d, terms:$t} + (if $l=="" then {} else {subject_label:$l} end)')" \
     | jq -r '.id // empty'
@@ -49,7 +80,7 @@ dk_ask() {
 # register clears it on its own when the question is answered -- `is_blocked` is
 # derived from whether that entry is still open, so there is nothing to remember.
 dk_blocked() {
-  dk -o /dev/null -w '%{http_code}' -X POST "http://d/entries/$1/moves" \
+  dk -o /dev/null -w '%{http_code}' -X POST "$DOCKET_URL/entries/$1/moves" \
      -d "$(jq -n --arg b "$2" --arg n "${3:-}" \
            '{move:"update", blocked_on:$b, note:($n|select(.!=""))}')"
 }
