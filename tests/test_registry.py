@@ -1,0 +1,126 @@
+"""The uid policy, as tests rather than as a paragraph.
+
+`docs/uid-policy.md` says uids are allocated monotonically and never reused, and
+that retirement keeps the row. Those three sentences are the whole audit argument
+— if `journalctl _UID=40001` can ever mean two different principals, the evidence
+stops being evidence. So they are tested here, not trusted.
+"""
+
+from datetime import date
+
+import pytest
+
+from fleetix import registry as registry_mod
+from fleetix.registry import PolicyError, Registry
+
+SEED = """\
+# a comment that must survive a write
+next_uid: 40001
+group: fleet # gid 40000
+
+principals: []
+"""
+
+
+@pytest.fixture
+def blank(tmp_path, monkeypatch):
+    monkeypatch.setattr(registry_mod.sysops, "name_of", lambda uid: None)
+    path = tmp_path / "principals.yaml"
+    path.write_text(SEED)
+    return Registry.load(path)
+
+
+def test_allocate_takes_next_uid_and_bumps_it(blank):
+    uid = blank.allocate("researcher", principal_id="abc", agent="reference.sh")
+    assert uid == 40001
+    assert blank.next_uid == 40002
+    assert blank.get("researcher").uid == 40001
+    assert blank.get("researcher").active
+
+
+def test_allocation_is_written_in_the_same_operation(blank):
+    blank.allocate("researcher")
+    reloaded = Registry.load(blank.path)
+    assert reloaded.next_uid == 40002
+    assert reloaded.get("researcher").uid == 40001
+
+
+def test_comments_survive_a_write(blank):
+    blank.allocate("researcher")
+    assert "a comment that must survive a write" in blank.path.read_text()
+    assert "gid 40000" in blank.path.read_text()
+
+
+def test_a_name_is_allocated_once(blank):
+    blank.allocate("researcher")
+    with pytest.raises(PolicyError, match="already in the registry"):
+        blank.allocate("researcher")
+
+
+def test_a_uid_held_by_a_row_is_never_handed_out_again(blank):
+    blank.allocate("researcher")
+    blank.retire("researcher")
+    blank.data["next_uid"] = 40001  # somebody edits the file backwards
+    with pytest.raises(PolicyError, match="never reused"):
+        blank.allocate("successor")
+
+
+def test_a_uid_that_exists_on_the_machine_is_refused(blank, monkeypatch):
+    """An account can outlive the row that described it. Re-adopting its number
+    is exactly what the policy forbids."""
+    monkeypatch.setattr(registry_mod.sysops, "name_of",
+                        lambda uid: "someone-else" if uid == 40001 else None)
+    with pytest.raises(PolicyError, match="already exists on this machine"):
+        blank.allocate("researcher")
+
+
+def test_allocation_outside_the_range_is_refused(blank):
+    blank.data["next_uid"] = 41000
+    with pytest.raises(PolicyError, match="outside the fleetix range"):
+        blank.allocate("researcher")
+
+
+def test_retirement_keeps_the_row_and_the_uid(blank):
+    blank.allocate("researcher")
+    retired = blank.retire("researcher", when=date(2026, 8, 21))
+    assert retired.valid_to == "2026-08-21"
+    assert retired.uid == 40001
+    assert retired.active is False
+    assert blank.get("researcher") is not None       # the row is never deleted
+    assert blank.next_uid == 40002                   # and the uid is not freed
+
+
+def test_retiring_twice_is_refused(blank):
+    blank.allocate("researcher")
+    blank.retire("researcher")
+    with pytest.raises(PolicyError, match="already retired"):
+        blank.retire("researcher")
+
+
+def test_a_uid_cannot_be_amended(blank):
+    blank.allocate("researcher")
+    with pytest.raises(PolicyError, match="not amendable"):
+        blank.update("researcher", uid=40009)
+
+
+def test_update_records_what_docket_said(blank):
+    blank.allocate("researcher")
+    blank.update("researcher", docket_identity="registered (uid -> party)")
+    assert Registry.load(blank.path).get("researcher").docket_identity.startswith("registered")
+
+
+def test_credentials_are_names_not_values(blank):
+    blank.allocate("researcher", credentials=["AGENT_RESEARCHER_TOKEN"])
+    assert blank.get("researcher").credentials == ("AGENT_RESEARCHER_TOKEN",)
+
+
+def test_a_written_row_matches_the_hand_written_ones(blank):
+    """The registry is a file people read. A row should not advertise whether a
+    program or a person wrote it."""
+    blank.allocate("researcher", principal_id="abc",
+                   credentials=["AGENT_RESEARCHER_TOKEN"], when=date(2026, 8, 21))
+    text = blank.path.read_text()
+    assert "valid_from: 2026-08-21" in text          # a date, not a quoted string
+    assert "valid_to: null" in text                  # a decision, not a blank
+    assert "credentials: [AGENT_RESEARCHER_TOKEN]" in text   # inline, like the rest
+    assert "  - name: researcher" in text            # the file's own indentation

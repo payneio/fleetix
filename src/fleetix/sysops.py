@@ -1,0 +1,220 @@
+"""Shelling out to the parts of Unix that hold a fleet.
+
+Everything privileged goes through `sudo` here, one call at a time, so that what
+fleetix needs root for is legible in one file. Reads are unprivileged wherever the
+kernel allows it: `journalctl _UID=` needs only the `adm` group, and `getent` needs
+nothing.
+
+Inspecting another principal does need `sudo`, and that is not a wart — a `0700`
+home the operator cannot read without asking is the property the whole design is
+built on.
+"""
+
+from __future__ import annotations
+
+import os
+import pwd
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class Denied(RuntimeError):
+    """A privileged step could not be taken."""
+
+
+@dataclass(frozen=True)
+class Result:
+    code: int
+    out: str
+    err: str
+
+    @property
+    def ok(self) -> bool:
+        return self.code == 0
+
+
+def run(*args: str, input_: str | None = None, check: bool = False) -> Result:
+    proc = subprocess.run(
+        args, capture_output=True, text=True, input=input_
+    )
+    result = Result(proc.returncode, proc.stdout.strip(), proc.stderr.strip())
+    if check and not result.ok:
+        raise Denied(f"{' '.join(args)} failed ({result.code}): {result.err or result.out}")
+    return result
+
+
+def sudo(*args: str, input_: str | None = None, check: bool = True) -> Result:
+    return run("sudo", *args, input_=input_, check=check)
+
+
+def as_user(name: str, *args: str, check: bool = False) -> Result:
+    """Run a command as a principal, with the runtime dir its user manager needs."""
+    uid = uid_of(name)
+    return sudo(
+        "-u", name, f"XDG_RUNTIME_DIR=/run/user/{uid}", *args, check=check
+    )
+
+
+# ---------------------------------------------------------------- accounts
+
+
+def uid_of(name: str) -> int | None:
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
+
+
+def name_of(uid: int) -> str | None:
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return None
+
+
+def accounts_in_range(low: int, high: int) -> dict[int, str]:
+    """Every account whose uid falls in the fleetix range, from `passwd`."""
+    return {
+        entry.pw_uid: entry.pw_name
+        for entry in pwd.getpwall()
+        if low <= entry.pw_uid <= high
+    }
+
+
+def group_exists(group: str) -> bool:
+    return run("getent", "group", group).ok
+
+
+# ---------------------------------------------------------------- files
+
+
+def write_privileged(path: Path, content: str, owner: str, mode: str) -> None:
+    """Write a file we may not own, atomically, without exposing it in transit.
+
+    The temp file is created 0600 in our own space and installed with its final
+    owner and mode in one step, so a credential file is never briefly readable.
+    """
+    with tempfile.NamedTemporaryFile("w", delete=False) as handle:
+        handle.write(content)
+        staged = Path(handle.name)
+    os.chmod(staged, 0o600)
+    try:
+        sudo("install", "-o", owner.split(":")[0], "-g", owner.split(":")[-1],
+             "-m", mode, str(staged), str(path))
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def write_maybe_privileged(path: Path, content: str, owner: str, mode: str) -> None:
+    """Write directly when we already own the file; escalate only when we must."""
+    if os.access(path, os.W_OK) or (
+        not path.exists() and os.access(path.parent, os.W_OK)
+    ):
+        staged = path.with_suffix(path.suffix + ".new")
+        staged.write_text(content)
+        os.chmod(staged, int(mode, 8))
+        staged.replace(path)
+        return
+    write_privileged(path, content, owner, mode)
+
+
+def read_privileged(path: Path, max_bytes: int = 4096) -> str | None:
+    """Read a file inside a 0700 home. Returns None when even sudo will not."""
+    if os.access(path, os.R_OK):
+        return path.read_text()[:max_bytes]
+    result = sudo("cat", str(path), check=False)
+    return result.out[:max_bytes] if result.ok else None
+
+
+def stat_privileged(path: Path) -> tuple[str, str, str] | None:
+    """(mode, owner, group) of a path we may not be able to reach. None if absent."""
+    result = sudo("stat", "-c", "%a %U %G", str(path), check=False)
+    if not result.ok:
+        return None
+    mode, owner, group = result.out.split()
+    return mode, owner, group
+
+
+def is_readable_by(name: str, path: str) -> bool:
+    """Whether a principal can read a path. The isolation check, run any day."""
+    return sudo("-u", name, "test", "-r", path, check=False).ok
+
+
+# ---------------------------------------------------------------- systemd
+
+
+def systemd_show(name: str, unit: str, *properties: str) -> dict[str, str]:
+    """Properties of a unit in a principal's own user manager."""
+    # `--timestamp=unix` so a *Timestamp property comes back as @epoch rather
+    # than "Fri 2026-08-21 11:51:05 PDT", which is not a thing to parse.
+    result = as_user(name, "systemctl", "--user", "--timestamp=unix", "show", unit,
+                     *[f"--property={p}" for p in properties])
+    if not result.ok:
+        return {}
+    values: dict[str, str] = {}
+    for line in result.out.splitlines():
+        key, _, value = line.partition("=")
+        values[key] = value
+    return values
+
+
+def await_user_manager(name: str, timeout: float = 15.0) -> bool:
+    """Wait for a principal's own `systemctl --user` to come up.
+
+    `loginctl enable-linger` returns before the manager exists: it asks logind to
+    start `user@<uid>.service` and that happens on its own schedule. Anything
+    running `systemctl --user` in the meantime fails to connect to a bus that is
+    not there yet, and — this is the part worth remembering — `systemctl enable`
+    reports that failure and carries on, so the principal ends up provisioned,
+    lingering, and never once ticking.
+    """
+    uid = uid_of(name)
+    if uid is None:
+        return False
+    deadline = time.monotonic() + timeout
+    runtime_dir = Path(f"/run/user/{uid}")
+    while time.monotonic() < deadline:
+        # Only the directory entry is checked, never its contents: it is 0700 and
+        # the principal's, and the operator reading inside it would be the thing
+        # this design is against. Readiness is asked of the manager itself.
+        if runtime_dir.is_dir() and as_user(
+            name, "systemctl", "--user", "is-system-running"
+        ).out not in ("", "offline"):
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def linger_enabled(name: str) -> bool:
+    return Path(f"/var/lib/systemd/linger/{name}").exists()
+
+
+def last_journal_time(uid: int) -> float | None:
+    """When this uid last said anything, from journald.
+
+    A more durable "last run" than systemd's own record: unit state lives in the
+    manager's memory, and a `disable` that leaves nothing referencing the service
+    lets systemd forget it ran at all. The journal does not forget, which is the
+    whole reason the audit argument rests on it.
+    """
+    result = run("journalctl", f"_UID={uid}", "-n", "1", "-o", "short-unix", "--no-pager")
+    if not result.ok or not result.out:
+        return None
+    stamp = result.out.split(None, 1)[0]
+    try:
+        return float(stamp)
+    except ValueError:
+        return None
+
+
+def journal(uid: int, lines: int = 10, follow: bool = False) -> Result | int:
+    """The journal for a uid. Following replaces this process — it is a tail."""
+    args = ["journalctl", f"_UID={uid}", "-n", str(lines), "--no-pager"]
+    if follow:
+        journalctl = shutil.which("journalctl") or "/usr/bin/journalctl"
+        os.execv(journalctl, [journalctl, *args[1:], "-f"])
+    return run(*args)

@@ -32,9 +32,33 @@ it, precisely because `DynamicUser` recycles and this range must not.
 
 ## The rule
 
-1. Take `next_uid` from `principals.yaml`.
+1. Take `next_uid` from the registry.
 2. Increment it. Never decrement it.
 3. On retirement set `valid_to` and **keep the row forever**. Never clear `uid`.
+
+**The rule is code now, not a request.** It used to be a paragraph asking whoever
+ran the provisioner to bump a number in the same commit, which is the kind of
+instruction that holds until the day it doesn't. `fleetix provision` takes the
+uid itself: `registry.allocate()` refuses a uid any row ever held *and* one
+`passwd` already knows — an account can outlive the row that described it, and
+re-adopting its number is the whole failure — then appends the row and bumps
+`next_uid` in one write. Nothing in the module can clear a uid or lower
+`next_uid`, and `fleetix doctor` re-checks the invariant against `passwd` and
+against docket's own uid→party table.
+
+## Where the registry lives
+
+`/var/lib/fleetix/principals.yaml`, root-owned, `0644`.
+
+Machine state, not a dotfile — deliberately. The audit argument is about *this
+box*: `journalctl _UID=`, file ownership and process accounting all record a
+number that means one thing here regardless of which operator account is asking.
+A registry under one operator's `$HOME` would be invisible to the next one, and
+two operators each holding their own idea of `next_uid` is precisely how a uid
+gets reused.
+
+Reads are unprivileged. Writes go through `sudo`, like every other privileged
+step in provisioning.
 
 A principal is `(principal_id, uid, valid_from, valid_to)`. `principal_id` is the
 identity — stable, portable, and the thing a credential attests to. **`uid` is one

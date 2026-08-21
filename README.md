@@ -44,6 +44,9 @@ holder declines. That gap is real work and it is **not** fleetix's job.
 - **Keeps the agent substitutable.** Each principal owns `~/agent`. Swapping
   opencode for claude-code, `pi`, or anything else is an edit to one file inside
   one principal's home, touching nothing shared.
+- **Shows you the fleet.** One `fleetix` command joins the four things that know
+  something — the registry, `passwd`, each principal's own user manager, and the
+  register — because none of them knows enough alone.
 
 ## What fleetix is not
 
@@ -71,20 +74,58 @@ holder declines. That gap is real work and it is **not** fleetix's job.
   check on a response nobody inspected will happily count a 404 as one item of
   work.
 
-## Layout
+## The CLI
+
+```bash
+fleetix ls [--watch]      the fleet: agent, state, last run, inbox
+fleetix show <name>       one principal: row, agent, unit, inbox, journal
+fleetix logs <name> -f    journalctl _UID=<uid>
+fleetix inbox [name]      what the register says it has been offered and taken
+fleetix doctor            the checks below
+
+fleetix provision <name> --secret <SECRET> --party <person-id> [--plan]
+fleetix retire <name> [--purge-home]
+fleetix run|pause|resume|edit <name>
+fleetix sync              reinstall the shared parts
+```
+
+`fleetix doctor` checks what has actually gone wrong here, not a generic
+checklist: a retired Wild PC job re-armed by a later `apply`, a shared runner left
+installed, a registry that disagrees with `passwd`, a uid about to be reused, an
+isolation claim nobody re-tested, an agent that stopped ticking and told only
+`journalctl`.
+
+Two things it will not do. It never frees a uid — there is no flag, and `retire`
+sets `valid_to` and keeps the row. And it never invents what an agent runs:
+`ls` reads `~/agent` rather than the registry's prose, because the principal owns
+that file and may have changed it.
+
+## The repo
 
 | path | what |
 |---|---|
-| `principals.yaml` | the registry — every principal ever allocated, including retired ones |
+| `src/fleetix/` | the CLI: registry, provisioning, the join, the checks |
+| `agent/reference.sh` | an agent that works. Not the required one. |
+| `agent/docket.sh` | the inbox library both agents source |
 | `docs/uid-policy.md` | why uids are never reused, and the allocation rule |
 | `docs/contract.md` | what a principal may assume; why `~/agent` is its own |
-| `bin/fleetix-provision` | give a principal a uid, a home and a user manager |
-| `bin/fleetix-deprovision` | take it away, without freeing the uid |
-| `agent/reference.sh` | an agent that works. Not the required one. |
-| `agent/coder.sh` | a second one: clones per task, pushes a branch, keeps nothing |
+| `docs/cli.md` | the command reference |
 
-Source lives here; `bin/fleetix-provision` installs the shared parts to
-`/srv/fleet/`, because a `0700` home is unreachable from another uid.
+## The fleet
+
+The repo is code. The fleet is on the box, in the ordinary places:
+
+| path | what |
+|---|---|
+| `/var/lib/fleetix/principals.yaml` | the registry — every principal ever allocated, including retired ones |
+| `~/.config/fleetix/config.toml` | the operator's settings; `/etc/fleetix/config.toml` may set machine defaults |
+| `~/.config/fleetix/agents/` | the operator's agent programs, searched before the shipped ones |
+| `/srv/fleet/` | the shared parts — a `0700` home is unreachable from another uid |
+| `/home/<name>/` | the principal's own |
+
+That split is the point. A uid is a fact about this machine, not a preference of
+one account, so the registry is machine state and not a dotfile. Cloning fleetix
+somewhere else should get you a program, not somebody else's three principals.
 
 ## Layout of a principal's home
 
@@ -102,5 +143,15 @@ without `sudo`.
 ## Status
 
 All three principals have their own uid — `researcher` (40001),
-`planner` (40002), `coder` (40003). Nothing runs as `payne` any more. See
-`principals.yaml`.
+`planner` (40002), `coder` (40003). Nothing runs as `payne` any more.
+
+40004 is spent: a throwaway `probe` principal, provisioned and retired the same
+day to exercise the provisioner end to end. Its row stays in the registry and its
+uid will never be handed out again, which is the policy behaving as written
+rather than an accident.
+
+```bash
+uv sync && uv run fleetix init    # adopt an existing principals.yaml
+uv run pytest -q
+fleetix ls
+```

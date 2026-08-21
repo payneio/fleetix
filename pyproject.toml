@@ -1,0 +1,35 @@
+[project]
+name = "fleetix"
+version = "0.1.0"
+description = "Fleetix — provision, retire and watch a fleet of agents that are Unix principals"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "ruamel.yaml>=0.18.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+fleetix = "fleetix.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fleetix"]
+
+# The reference agent and its library ship with the package: `fleetix sync`
+# installs them to the shared dir, and a fresh clone must be able to provision
+# without the operator having written an agent first.
+[tool.hatch.build.targets.wheel.force-include]
+"agent" = "fleetix/agent"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
