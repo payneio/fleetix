@@ -28,7 +28,8 @@ free to ignore it and install its own runtime in its own home. Nothing checks.
 **Where an agent program comes from.** `fleetix provision --agent <name>` searches
 the operator's `~/.config/fleetix/agents/` first and the shipped `agent/` second,
 so replacing the reference agent — or writing one that has nothing to do with
-it — never means editing this repo. What that resolves to is installed under
+it — never means editing this repo. How to write one is
+[agents.md](agents.md). What that resolves to is installed under
 `/srv/fleet` and named in the principal's `~/agent`, once. After that the file is
 the principal's and fleetix does not touch it again; `fleetix ls` reads it rather
 than the registry, because the registry records what was intended and that file

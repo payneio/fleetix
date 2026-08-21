@@ -183,6 +183,40 @@ def _principal(status: fleet.Status) -> list[Check]:
         else Check(f"{name}: modes", OK, "home 0700, credential 0600, agent 0700, all its own")
     )
 
+    # A runtime keeps its own config and cache under ~/.config. `install -d`
+    # creates missing parents as root, so a principal could end up unable to
+    # write its own — which nothing notices until the first time it is offered
+    # work and its runtime tries to start. researcher was in exactly that state:
+    # `EACCES: mkdir '/home/researcher/.config/opencode'`.
+    if not sysops.is_writable_by(name, str(home / ".config")):
+        checks.append(Check(
+            f"{name}: own config", FAIL,
+            f"{home}/.config is not writable by {name} — its runtime cannot create "
+            "state of its own, and will fail the first time it is given work",
+        ))
+    else:
+        checks.append(Check(f"{name}: own config", OK, "can create its own runtime state"))
+
+    # The registry records which credentials a principal was given. The env file
+    # is what it actually holds. They drift, and the registry is what anyone
+    # reads to answer "what can this agent reach".
+    # The first recorded credential is the *secret* holding the worker token; the
+    # env file writes it under the contract-level name WILD_LIFE_WORKER_TOKEN.
+    # Every other credential keeps its own name in both places.
+    held = set(sysops.credential_names(name))
+    recorded = set(status.principal.credentials[1:]) | {"WILD_LIFE_WORKER_TOKEN"}
+    if held and held != recorded:
+        extra = ", ".join(sorted(held - recorded)) or "none"
+        missing = ", ".join(sorted(recorded - held)) or "none"
+        checks.append(Check(
+            f"{name}: credentials", WARN,
+            f"the registry and its env file disagree — holds but unrecorded: {extra}; "
+            f"recorded but absent: {missing}",
+        ))
+    else:
+        checks.append(Check(f"{name}: credentials", OK,
+                            f"{len(held)} credential(s), as recorded"))
+
     if status.timer_enabled != "enabled" or not status.linger:
         checks.append(Check(
             f"{name}: timer", WARN,

@@ -139,6 +139,24 @@ def stat_privileged(path: Path) -> tuple[str, str, str] | None:
     return mode, owner, group
 
 
+def credential_names(name: str) -> list[str]:
+    """The names in a principal's env file. Never the values.
+
+    `cut` runs under sudo rather than reading the file here, so no credential
+    value is ever loaded into this process — the operator wants to know *which*
+    credentials a principal holds, and that is a different question from what
+    they are.
+    """
+    result = sudo("cut", "-d=", "-f1", f"/home/{name}/.config/fleet/env", check=False)
+    if not result.ok:
+        return []
+    return [line.strip() for line in result.out.splitlines() if line.strip()]
+
+
+def is_writable_by(name: str, path: str) -> bool:
+    return sudo("-u", name, "test", "-w", path, check=False).ok
+
+
 def is_readable_by(name: str, path: str) -> bool:
     """Whether a principal can read a path. The isolation check, run any day."""
     return sudo("-u", name, "test", "-r", path, check=False).ok

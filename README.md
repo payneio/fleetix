@@ -109,6 +109,7 @@ that file and may have changed it.
 | `agent/docket.sh` | the inbox library both agents source |
 | `docs/uid-policy.md` | why uids are never reused, and the allocation rule |
 | `docs/contract.md` | what a principal may assume; why `~/agent` is its own |
+| `docs/agents.md` | writing an agent — Claude Code, opencode, pi, OpenClaw, Amplifier Agent |
 | `docs/cli.md` | the command reference |
 
 ## The fleet

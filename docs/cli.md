@@ -54,6 +54,10 @@ count would hide the distinction the protocol exists for.
 | `fleetix edit <name>` | `$EDITOR` on its `~/agent`, as that principal |
 | `fleetix sync` | reinstall the shared parts to `/srv/fleet` |
 
+`--agent` names a program in `~/.config/fleetix/agents/` or one shipped with
+fleetix. Writing one — and what each runtime needs from a home that starts empty
+— is [agents.md](agents.md).
+
 `provision` checks everything it can before it takes a uid — the name is free,
 the agent resolves, every named secret reads back non-empty — because a uid spent
 on a run that failed at step three is spent forever. `--plan` prints the steps
