@@ -56,6 +56,21 @@ holder declines. That gap is real work and it is **not** fleetix's job.
   own software; agents that were Wild PC jobs *leave* that system when they get
   their own uid, because a systemd user unit cannot set `User=`.
 
+  **Leaving means retiring the manifest, not disabling the unit.** The three old
+  agent jobs were disabled when the agents moved. A later `wildpc apply`
+  reconciled from the manifests, which were still on disk, and re-armed the
+  timers — so both runners polled at once. The old runner then hit an endpoint
+  that had since been retired, got a 404, and sized the response with
+  `jq length`: on the body `{"detail":"Not Found"}` that is **1**, so it believed
+  it had work forever and ran its model every 60 seconds against a phantom.
+  Caught after four runs; the manifests and rendered units are in
+  `~/.wildpc/backups/retired-agent-jobs-20260821/`.
+
+  Two things worth not rediscovering. A declarative system undoes an imperative
+  `disable`, so retire the declaration. And an error body is a value — a length
+  check on a response nobody inspected will happily count a 404 as one item of
+  work.
+
 ## Layout
 
 | path | what |
