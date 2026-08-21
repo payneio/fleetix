@@ -49,7 +49,8 @@ DIR="${AGENT_DIR:?AGENT_DIR not set}"
 exec 9>"$DIR/.lock"                    # a run can outlast the 60s tick
 flock -n 9 || { echo "$(date -Is) $NAME busy, skip"; exit 0; }
 
-ME="$(dk_me)"                          # identity from the socket; no token
+dk_enrol || exit 1                     # first run: spend the ticket, keep the token
+ME="$(dk_me)"                          # identity from the credential we hold
 [ -z "$ME" ] && { echo "cannot reach docket — doing nothing" >&2; exit 1; }
 
 # Answer what was offered. Accepting is a promise, so the agent makes it itself.
@@ -71,7 +72,7 @@ Four rules the shape encodes, each of which was learned rather than designed:
 
 | | |
 |---|---|
-| **Identity is observed, not presented** | the connection to `$DOCKET_SOCK` carries the uid; there is no token to lose |
+| **Identity is a credential, and it is the thing to protect** | the token at `$DK_CRED` *is* this agent; it was the kernel's word for it until docket dropped peer credentials |
 | **It is offered work; it never takes work nobody offered it** | a queue cannot express a refusal, so an agent reading one can only ever say yes |
 | **It does not act while the ball is in the other party's court** | `dk_my_turn` skips anything whose last move was its own `update` |
 | **The runner reads the outcome, the model does not report it** | an agent that says it finished and a task still open disagree; the task is the evidence |

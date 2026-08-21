@@ -43,8 +43,12 @@ uid itself: `registry.allocate()` refuses a uid any row ever held *and* one
 `passwd` already knows — an account can outlive the row that described it, and
 re-adopting its number is the whole failure — then appends the row and bumps
 `next_uid` in one write. Nothing in the module can clear a uid or lower
-`next_uid`, and `fleetix doctor` re-checks the invariant against `passwd` and
-against docket's own uid→party table.
+`next_uid`, and `fleetix doctor` re-checks the invariant against `passwd`.
+
+The check used to run against docket's own uid→party table as well. Docket has
+no such table since it dropped peer credentials — it knows parties and
+credentials, and nothing about uids — so `passwd` and the registry are now the
+only two things that can disagree about a number.
 
 ## Where the registry lives
 

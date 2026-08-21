@@ -71,7 +71,7 @@ credentialed and never once ticking. That is what happened the first time this
 was run, and `fleetix ls` is what said so.
 
 `--party` is the Wild Life Person id the principal acts as. Without it, docket has
-no uid→party binding to make and the principal falls back to presenting a token
+no ticket to write and the principal has no way to reach docket at all
 like anything off-box. That is allowed, and `--force` says so out loud.
 
 There is no flag that frees a uid, and there will not be one. See
@@ -89,7 +89,7 @@ something that has already happened here once.
 | shared parts | `/srv/fleet` drifted from source; `fleetix sync` fixes it |
 | accounts / unregistered accounts / uid bindings | the registry and `passwd` disagree, or a uid in range belongs to nobody |
 | next_uid | a uid is about to be reused |
-| docket identities | docket's uid→party table and the registry disagree |
+| docket credentials | a principal has no live credential, or holds one for a party the registry does not agree with |
 | isolation | each principal is re-tested against `/home/payne`, the secrets store and `/data` |
 | modes | home `0700`, credential `0600`, `~/agent` `0700`, all owned by the principal |
 | ticks | an agent that stopped working and told only `journalctl` |
@@ -107,7 +107,7 @@ shared_dir        = "/srv/fleet"
 group             = "fleet"
 uid_range         = [40000, 40999]
 docket_url        = "http://127.0.0.1:9006"
-docket_socket     = "/run/docket/docket.sock"
+docket_url        = "http://127.0.0.1:9006"
 wild_life_api_url = "http://localhost:9005"
 secret_command    = "wildpc secret get {name}"
 git_owner         = "payneio"

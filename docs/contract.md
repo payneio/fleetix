@@ -73,7 +73,14 @@ reports what became of it over the protocol in
 [docket](../../docket/docs/protocol.md) — fleetix neither defines it nor
 implements it, and never learns what any of the work was.
 
-What fleetix *does* provide is the thing that makes it trustworthy: the agent
-reaches docket over `/run/docket/docket.sock`, and the kernel tells docket which
-uid connected. **No credential is presented.** An agent cannot claim to be
-another agent, and there is no token to lose.
+What fleetix *does* provide is where the agent's credential lives: a token under
+`~/.docket/`, mode 600 in a mode 700 home no other uid can read. The agent enrols
+for it on first run by spending a single-use ticket, so provisioning carries a
+secret that expires and the durable one is minted at the far end.
+
+This used to be better and is now simpler. The agent reached docket over
+`/run/docket/docket.sock` and the kernel said which uid had connected — no
+credential presented, nothing to lose. Docket dropped peer credentials because
+they needed unix accounts, worked on one machine, and decided nothing. **The cost
+lands here:** anything that can read that file is this agent, from anywhere that
+can reach the register, until somebody revokes it.
