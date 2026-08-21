@@ -1,6 +1,6 @@
 """Where fleetix keeps things, and why each thing is kept there.
 
-Three kinds of file, three homes:
+Two kinds of file, two homes:
 
 * **The registry** is machine state. A uid is a fact about this box — provisioning
   is `sudo`, `journalctl _UID=` attributes machine-wide, and a second operator
@@ -9,9 +9,10 @@ Three kinds of file, three homes:
 * **Settings** are the operator's, and XDG says where those live. A machine file
   at `/etc/fleetix/config.toml` may set defaults for everyone; the user file
   overrides it.
-* **Agent programs** are the operator's too. `~/.config/fleetix/agents/` is
-  searched before the ones shipped with the package, so replacing the reference
-  agent never means editing this repo.
+
+There is deliberately no third: fleetix ships no agent and searches no path for
+one. What a principal runs is `~/agent`, written once as a stub and replaced by
+whoever installs an agent there. See docs/contract.md.
 """
 
 from __future__ import annotations
@@ -37,18 +38,3 @@ def user_config_file() -> Path:
 
 def machine_config_file() -> Path:
     return Path(os.environ.get("FLEETIX_MACHINE_CONFIG") or MACHINE_CONFIG)
-
-
-def user_agents_dir() -> Path:
-    return user_config_dir() / "agents"
-
-
-def package_agents_dir() -> Path:
-    """The agents shipped with fleetix — the reference agent and its library.
-
-    Installed as package data; running from a checkout it is the repo's `agent/`.
-    """
-    packaged = Path(__file__).resolve().parent / "agent"
-    if packaged.is_dir():
-        return packaged
-    return Path(__file__).resolve().parents[2] / "agent"

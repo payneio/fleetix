@@ -1,13 +1,14 @@
-"""Settings, and where an agent program comes from.
+"""Settings.
 
 Resolution is most-specific-wins: environment, then the operator's
 `~/.config/fleetix/config.toml`, then the machine's `/etc/fleetix/config.toml`,
 then the defaults below.
 
-`secret_command` is the one that earns its keep. The shell provisioner shelled
-out to `wildpc secret get` directly, and Wild PC's own rule is that a program must
-not depend on Wild PC. Keeping the same default behind a setting removes the
-dependency without changing what happens on this box.
+Note what is *not* here. No docket url, no api url, no list of runtimes. Fleetix
+houses an agent; it does not know what the agent talks to or what it is written
+in. The one integration point left is `secret_command`, and even that is a
+command the operator names — the shell provisioner called `wildpc secret get`
+directly, and Wild PC's own rule is that a program must not depend on Wild PC.
 """
 
 from __future__ import annotations
@@ -28,27 +29,20 @@ ENV_PREFIX = "FLEETIX_"
 @dataclass
 class Config:
     registry_path: Path = paths.DEFAULT_REGISTRY
+    #: A place every principal can read, because a 0700 home is unreachable from
+    #: another uid. Fleetix creates it and guarantees its modes; what goes in it
+    #: is not fleetix's business. See docs/contract.md.
     shared_dir: Path = Path("/srv/fleet")
     group: str = "fleet"
     gid: int = 40000
     uid_min: int = 40000
     uid_max: int = 40999
-    docket_url: str = "http://127.0.0.1:9006"
-    docket_socket: str = "/run/docket/docket.sock"
-    docket_token_secret: str = "DOCKET_TOKEN"
-    wild_life_api_url: str = "http://localhost:9005"
+    #: How long systemd waits before starting `~/agent` again after it exits.
+    #: Small by default: the agent is expected to keep running, so an exit is a
+    #: fault rather than a schedule. An operator who wants the restart to *be*
+    #: the schedule raises it.
+    restart_sec: int = 10
     secret_command: str = "wildpc secret get {name}"
-    git_owner: str = "payneio"
-    #: Self-contained runtimes copied into <shared_dir>/bin for convenience. A
-    #: 0700 home is unreachable from another uid, so a copy has to exist
-    #: somewhere a principal can reach — see docs/contract.md. Nothing requires
-    #: an agent to use them.
-    runtime_binaries: list[str] = field(
-        default_factory=lambda: [
-            "~/.opencode/bin/opencode",
-            "~/.local/bin/claude",
-        ]
-    )
     #: Where the config was read from, in the order applied. Reported by `doctor`.
     sources: list[Path] = field(default_factory=list)
 
@@ -57,7 +51,7 @@ class Config:
 
         Never logged, never written anywhere but the principal's own 0600 env
         file. A missing secret is fatal: provisioning a principal with an empty
-        credential produces an agent that runs and fails every tick.
+        credential produces an agent that runs and fails every time.
         """
         cmd = [part.format(name=name) for part in shlex.split(self.secret_command)]
         try:
@@ -73,47 +67,6 @@ class Config:
             raise RuntimeError(f"secret {name} is empty")
         return value
 
-    def agent_source(self, name: str) -> Path:
-        """The agent program called `name`, operator's dir first.
-
-        Accepts a path as well as a name, so an agent can be tried from anywhere
-        before it is worth keeping.
-        """
-        candidate = Path(name).expanduser()
-        if candidate.is_file() and (candidate.is_absolute() or len(candidate.parts) > 1):
-            return candidate.resolve()
-        stem = name[:-3] if name.endswith(".sh") else name
-        for directory in (paths.user_agents_dir(), paths.package_agents_dir()):
-            found = directory / f"{stem}.sh"
-            if found.is_file():
-                return found
-        raise FileNotFoundError(
-            f"no agent named {stem!r} in {paths.user_agents_dir()} "
-            f"or {paths.package_agents_dir()}"
-        )
-
-    def agents_available(self) -> dict[str, Path]:
-        """Every agent program on the search path. The operator's shadow the shipped."""
-        found: dict[str, Path] = {}
-        for directory in (paths.package_agents_dir(), paths.user_agents_dir()):
-            if not directory.is_dir():
-                continue
-            for item in sorted(directory.glob("*.sh")):
-                if item.name == "docket.sh":  # the library, not an agent
-                    continue
-                found[item.stem] = item
-        return found
-
-    def installed_name(self, agent: str) -> str:
-        """What the agent is called under the shared dir.
-
-        `reference.sh` has been installed as `reference-agent` since the first
-        principal, and every `~/agent` on this box execs that path. The mapping
-        is preserved deliberately: renaming it would break a running fleet.
-        """
-        stem = Path(agent).stem
-        return stem if stem.endswith("-agent") else f"{stem}-agent"
-
 
 _TYPES = {f.name: f.type for f in fields(Config)}
 
@@ -124,8 +77,6 @@ def _coerce(key: str, value: object) -> object:
         return Path(str(value)).expanduser()
     if kind == "int":
         return int(value)  # type: ignore[arg-type]
-    if kind == "list[str]" and isinstance(value, str):
-        return [part for part in value.split(":") if part]
     return value
 
 
@@ -150,3 +101,18 @@ def load() -> Config:
         if env:
             setattr(cfg, key, _coerce(key, env))
     return cfg
+
+
+def parse_secret(spec: str) -> tuple[str, str]:
+    """`NAME=SECRET`, or `SECRET` when the two are the same.
+
+    The variable a principal reads and the secret it is fetched from are
+    different names, and conflating them is how `WILD_LIFE_WORKER_TOKEN` came to
+    be hardcoded in a program that has no business knowing what wild-life is.
+    """
+    name, sep, secret = spec.partition("=")
+    if not sep:
+        return name, name
+    if not name or not secret:
+        raise ValueError(f"expected NAME=SECRET, got {spec!r}")
+    return name, secret

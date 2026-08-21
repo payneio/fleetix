@@ -207,6 +207,22 @@ def await_user_manager(name: str, timeout: float = 15.0) -> bool:
     return False
 
 
+def await_no_processes(name: str, timeout: float = 15.0) -> bool:
+    """Wait until nothing is running as this principal.
+
+    `userdel` refuses while a process is alive, and `loginctl terminate-user`
+    returns before the kill has landed. Under the old oneshot units there was
+    rarely anything running to begin with; an agent that is *meant* to keep
+    running makes this the normal case rather than the rare one.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not run("pgrep", "-u", name).ok:   # exit 1 == no matching processes
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def linger_enabled(name: str) -> bool:
     return Path(f"/var/lib/systemd/linger/{name}").exists()
 

@@ -1,8 +1,11 @@
 """The operator's side of the fleet.
 
-Four sources have to be joined to answer "what is my fleet doing": the registry,
-`passwd`, each principal's own systemd user manager, and docket. This is that
+Three sources have to be joined to answer "what is on this machine": the
+registry, `passwd`, and each principal's own systemd user manager. This is that
 join, plus the two commands that change anything — `provision` and `retire`.
+
+What an agent is *doing* is not here, and cannot be: fleetix does not know what
+work is. Ask whatever the agent talks to.
 
 Read-only commands never need `sudo` for the journal (payne is in `adm`) but do
 need it to look inside a 0700 home. That is the design showing through: the
@@ -11,8 +14,8 @@ operator cannot read a principal's home by accident, only by asking.
 
 from __future__ import annotations
 
+import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -27,9 +30,8 @@ from rich.text import Text
 
 from fleetix import doctor as doctor_mod
 from fleetix import fleet, paths, provision, sysops
-from fleetix.config import Config, load
-from fleetix.docket import Docket
-from fleetix.registry import PolicyError, Registry
+from fleetix.config import Config, load, parse_secret
+from fleetix.registry import PolicyError, Registry, _inline
 
 app = typer.Typer(
     add_completion=False,
@@ -40,7 +42,8 @@ console = Console()
 
 HEALTH_STYLE = {
     "ok": "green",
-    "paused": "yellow",
+    "unarmed": "cyan",
+    "stopped": "yellow",
     "failed": "red",
     "missing": "red",
     "retired": "dim",
@@ -75,54 +78,65 @@ def _say(message: str) -> None:
 # --------------------------------------------------------------------- ls
 
 
-def _inbox_cell(status: fleet.Status) -> str:
-    """What the register says is in front of this principal, in as few words.
-
-    `offered` and `accepted` are different situations: one is work it has not
-    answered yet, the other is a promise it has made. Collapsing them into a
-    single count would hide the distinction the protocol exists for.
-    """
-    if not status.docket_ok:
-        return "—"
-    parts = []
-    if status.offered:
-        parts.append(f"{status.offered} offered")
-    if status.accepted:
-        parts.append(f"{status.accepted} taken")
-    return ", ".join(parts) or "empty"
-
-
 def _table(statuses: list[fleet.Status]) -> Table:
     table = Table(box=None, pad_edge=False, header_style="bold")
-    for column in ("NAME", "UID", "AGENT", "STATE", "LAST RUN", "INBOX", "PARTY"):
+    for column in ("NAME", "UID", "AGENT", "STATE", "UPTIME", "RESTARTS"):
         table.add_column(column, no_wrap=True)
     for status in statuses:
-        agent = status.agent_program or (status.principal.agent or "?").split()[0]
         table.add_row(
             status.name,
             str(status.uid),
-            agent.removesuffix("-agent").removesuffix(".sh"),
+            status.agent_program or "—",
             Text(status.health, style=HEALTH_STYLE.get(status.health, "")),
-            fleet.since(status.last_run),
-            _inbox_cell(status),
-            (status.party or "").replace("wild-life:person:", "")[:8] or "—",
+            fleet.uptime(status.since) if status.health == "ok" else "—",
+            str(status.restarts) if status.health == "ok" else "—",
         )
     return table
+
+
+def _as_dict(status: fleet.Status) -> dict:
+    """One principal, for something else to join against.
+
+    Everything here is fleetix's to know. Nothing here is about the work: that
+    belongs to whatever the agent talks to, and this is the key it joins on.
+    """
+    person = status.principal
+    return {
+        "name": person.name,
+        "uid": person.uid,
+        "principal_id": person.principal_id,
+        "valid_from": person.valid_from,
+        "valid_to": person.valid_to,
+        "credentials": list(person.credentials),
+        "state": status.health,
+        "agent": status.agent_program,
+        "unarmed": status.unarmed,
+        "unit_state": status.unit_state,
+        "unit_enabled": status.unit_enabled,
+        "since": status.since.isoformat() if status.since else None,
+        "restarts": status.restarts,
+        "linger": status.linger,
+    }
 
 
 @app.command("ls")
 def list_principals(
     watch: bool = typer.Option(False, "--watch", "-w", help="redraw every few seconds"),
     all_: bool = typer.Option(False, "--all", "-a", help="include retired principals"),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable, one object per principal"),
     interval: float = typer.Option(5.0, help="seconds between redraws with --watch"),
 ) -> None:
     """The fleet, one row per principal."""
     config = _config()
     registry = _registry(config)
-    register = Docket(config)
+
+    if as_json:
+        rows = [_as_dict(s) for s in fleet.gather(config, registry, include_retired=all_)]
+        console.print_json(json.dumps(rows))
+        return
 
     def snapshot() -> Table:
-        return _table(fleet.gather(config, registry, register, include_retired=all_))
+        return _table(fleet.gather(config, registry, include_retired=all_))
 
     if not watch:
         console.print(snapshot())
@@ -131,9 +145,8 @@ def list_principals(
         try:
             while True:
                 time.sleep(interval)
-                registry_reloaded = Registry.load(config.registry_path)
                 live.update(_table(fleet.gather(
-                    config, registry_reloaded, register, include_retired=all_)))
+                    config, Registry.load(config.registry_path), include_retired=all_)))
         except KeyboardInterrupt:
             pass
 
@@ -143,12 +156,11 @@ def list_principals(
 
 @app.command()
 def show(name: str) -> None:
-    """One principal in full: its row, its agent, its unit, its inbox, its journal."""
+    """One principal in full: its row, what it runs, its unit, its journal."""
     config = _config()
     registry = _registry(config)
     person = _principal_or_exit(registry, name)
-    register = Docket(config)
-    status = fleet.status_of(person, config, register, register.identities())
+    status = fleet.status_of(person, config)
 
     console.print(f"[bold]{person.name}[/bold]  uid {person.uid}  "
                   f"[{HEALTH_STYLE.get(status.health, '')}]{status.health}[/]")
@@ -156,51 +168,27 @@ def show(name: str) -> None:
     console.print(f"  valid         {person.valid_from or '?'} → {person.valid_to or 'open'}")
     console.print(f"  credentials   {', '.join(person.credentials) or '—'}"
                   "   [dim](names only; values live in its own 0600 file)[/dim]")
-    console.print(f"  docket        {status.party or 'unregistered'}")
     if person.notes:
         console.print(f"  notes         {str(person.notes).strip()}")
 
     console.print("\n[bold]what it runs[/bold]   [dim]~/agent — the principal's own file[/dim]")
-    console.print(f"  program       {status.agent_program or '(unreadable)'}")
-    for key, value in (status.agent_env or {}).items():
-        console.print(f"  {key.lower():<13} {value}")
+    if status.unarmed:
+        console.print("  [cyan]unarmed[/cyan] — nothing installed yet. Replace "
+                      f"/home/{person.name}/agent (docs/agents.md).")
+    else:
+        console.print(f"  program       {status.agent_program or '(unreadable)'}")
 
     console.print("\n[bold]its user manager[/bold]")
-    console.print(f"  timer         {status.timer_state or '—'} ({status.timer_enabled or '—'})"
+    console.print(f"  unit          {status.unit_state or '—'} ({status.unit_enabled or '—'})"
                   f", linger {'on' if status.linger else 'off'}")
-    console.print(f"  last run      {fleet.since(status.last_run)}"
-                  f", result {status.last_result or '—'}")
-
-    if status.party:
-        entries = register.entries(status.party)
-        console.print("\n[bold]inbox[/bold]")
-        _print_entries(Docket.inbox(entries, status.party))
+    console.print(f"  up            {fleet.uptime(status.since)}"
+                  f", {status.restarts} restart(s), last result {status.last_result or '—'}")
 
     console.print("\n[bold]journal[/bold]   [dim]journalctl _UID="
                   f"{person.uid} — written by journald, not by the agent[/dim]")
     result = sysops.journal(person.uid, lines=10)
     for line in (result.out or "(nothing)").splitlines():
         console.print(f"  [dim]{line}[/dim]")
-
-
-def _print_entries(entries: list[dict]) -> None:
-    if not entries:
-        console.print("  [dim](empty)[/dim]")
-        return
-    table = Table(box=None, pad_edge=False, header_style="bold", padding=(0, 1))
-    for column in ("STATE", "SUBJECT", "QUIET", "LAST MOVE"):
-        table.add_column(column)
-    for entry in entries:
-        moves = entry.get("moves") or []
-        last = moves[-1] if moves else {}
-        quiet = entry.get("quiet_for_seconds")
-        table.add_row(
-            entry.get("state", "?"),
-            entry.get("subject_label") or entry.get("subject", "?"),
-            f"{int(quiet // 60)}m" if quiet else "—",
-            f"{last.get('move', '—')} by {(last.get('by') or '').split(':')[-1][:8]}",
-        )
-    console.print(table)
 
 
 # ------------------------------------------------------------------- logs
@@ -222,29 +210,6 @@ def logs(
     console.print(result.out or "(nothing)", highlight=False)
 
 
-# ------------------------------------------------------------------ inbox
-
-
-@app.command()
-def inbox(name: str = typer.Argument(None, help="one principal, or all of them")) -> None:
-    """What the register says each principal has been offered and taken on."""
-    config = _config()
-    registry = _registry(config)
-    register = Docket(config)
-    if not register.reachable():
-        console.print(f"[yellow]docket unreachable at {config.docket_url}[/yellow]")
-        raise typer.Exit(1)
-    identities = register.identities()
-    people = [_principal_or_exit(registry, name)] if name \
-        else registry.principals(include_retired=False)
-    for person in people:
-        status = fleet.status_of(person, config, register, identities)
-        console.print(f"[bold]{person.name}[/bold]  {status.party or '(unregistered)'}")
-        if status.party:
-            _print_entries(Docket.inbox(register.entries(status.party), status.party))
-        console.print()
-
-
 # ----------------------------------------------------------------- doctor
 
 
@@ -253,7 +218,7 @@ def doctor() -> None:
     """Check the things that have gone wrong here before."""
     config = _config()
     registry = _registry(config)
-    checks = doctor_mod.run(config, registry, Docket(config))
+    checks = doctor_mod.run(config, registry)
     marks = {"ok": "[green]ok  [/green]", "warn": "[yellow]warn[/yellow]", "fail": "[red]FAIL[/red]"}
     for check in checks:
         console.print(f"{marks[check.state]}  {check.name:<24} {check.detail}")
@@ -270,26 +235,33 @@ def doctor() -> None:
 
 def provision_(
     name: str = typer.Argument(..., help="the principal's name"),
-    secret: str = typer.Option(..., "--secret", help="secret holding its worker token"),
-    extra: list[str] = typer.Option([], "--extra", help="further secrets, by name"),
-    agent: str = typer.Option("reference", "--agent", help="agent program, by name or path"),
-    runtime: str = typer.Option("claude", "--runtime"),
-    model: str = typer.Option("sonnet", "--model"),
-    party: str = typer.Option(None, "--party", help="the Wild Life Person id it acts as"),
-    schedule: str = typer.Option("*:0/1", "--schedule", help="OnCalendar for its timer"),
-    workspace_src: Path = typer.Option(None, "--workspace-src"),
+    secret: list[str] = typer.Option(
+        [], "--secret",
+        help="a credential as NAME=SECRET, or SECRET when the two are the same. Repeatable.",
+    ),
+    principal_id: str = typer.Option(None, "--principal-id", help="the identity this uid binds"),
+    restart_sec: int = typer.Option(None, "--restart-sec",
+                                    help="seconds before ~/agent is started again after it exits"),
     notes: str = typer.Option(None, "--notes", help="recorded in the registry"),
     plan: bool = typer.Option(False, "--plan", help="print the steps and change nothing"),
     force: bool = typer.Option(False, "--force", help="proceed despite warnings"),
 ) -> None:
-    """Give a principal a uid, a home, a credential and a user manager."""
+    """Give a principal a uid, a home, a credential and a user manager.
+
+    What it does NOT give it is an agent. `~/agent` is written once as a stub;
+    installing something there is a separate, deliberate step.
+    """
     config = _config()
     registry = _registry(config)
+    try:
+        secrets = [parse_secret(spec) for spec in secret]
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+
     worker = provision.Provisioner(
-        config=config, registry=registry, name=name, token_secret=secret,
-        extra_secrets=list(extra), agent=agent, runtime=runtime, model=model,
-        party_person_id=party, schedule=schedule, workspace_src=workspace_src,
-        notes=notes, emit=_say,
+        config=config, registry=registry, name=name, secrets=secrets,
+        principal_id=principal_id, restart_sec=restart_sec, notes=notes, emit=_say,
     )
 
     if plan:
@@ -311,8 +283,10 @@ def provision_(
     except (PolicyError, sysops.Denied, RuntimeError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
-    console.print(f"\n[green]{person.name} is uid {person.uid}.[/green] "
-                  f"Watch it: [bold]fleetix logs {person.name} -f[/bold]")
+    console.print(f"\n[green]{person.name} is uid {person.uid}, and unarmed.[/green]")
+    console.print(f"  Install an agent at [bold]/home/{person.name}/agent[/bold] "
+                  "(0700, owned by it), then:")
+    console.print(f"  [bold]fleetix resume {person.name}[/bold]")
 
 
 app.command("provision")(provision_)
@@ -343,39 +317,36 @@ def retire(
 
 
 @app.command()
-def run(name: str) -> None:
-    """Tick a principal now, instead of waiting for its timer."""
-    config = _config()
-    registry = _registry(config)
-    person = _principal_or_exit(registry, name)
-    result = sysops.as_user(person.name, "systemctl", "--user", "start", fleet.SERVICE)
-    if not result.ok:
-        console.print(f"[red]{result.err or result.out}[/red]")
-        raise typer.Exit(1)
-    console.print(f"ticked {person.name}; see [bold]fleetix logs {person.name}[/bold]")
+def restart(name: str) -> None:
+    """Start `~/agent` again — after installing one, or to pick up an edit."""
+    _unit(name, "restart")
 
 
 @app.command()
 def pause(name: str) -> None:
-    """Stop a principal's timer. Its account, home and credential are untouched."""
-    _timer(name, "disable")
+    """Stop a principal and keep it stopped across a reboot.
+
+    Its account, home and credential are untouched; only the unit is off.
+    """
+    _unit(name, "disable", now=True)
 
 
 @app.command()
 def resume(name: str) -> None:
-    """Start a principal's timer again."""
-    _timer(name, "enable")
+    """Start a principal, and have it come up with the machine again."""
+    _unit(name, "enable", now=True)
 
 
-def _timer(name: str, verb: str) -> None:
+def _unit(name: str, verb: str, now: bool = False) -> None:
     config = _config()
     registry = _registry(config)
     person = _principal_or_exit(registry, name)
-    result = sysops.as_user(person.name, "systemctl", "--user", verb, "--now", fleet.TIMER)
+    args = ["systemctl", "--user", verb] + (["--now"] if now else []) + [provision.UNIT]
+    result = sysops.as_user(person.name, *args)
     if not result.ok:
         console.print(f"[red]{result.err or result.out}[/red]")
         raise typer.Exit(1)
-    console.print(f"{person.name}: timer {'off' if verb == 'disable' else 'on'}")
+    console.print(f"{person.name}: {verb}d — see [bold]fleetix logs {person.name}[/bold]")
 
 
 @app.command()
@@ -386,16 +357,9 @@ def edit(name: str) -> None:
     person = _principal_or_exit(registry, name)
     editor = os.environ.get("EDITOR", "vi")
     console.print(f"[dim]editing /home/{person.name}/agent as {person.name} — this file is "
-                  "the principal's, and it is where the runtime is chosen[/dim]")
+                  "the principal's, and it decides everything fleetix does not[/dim]")
     subprocess.run(["sudo", "-u", person.name, editor, f"/home/{person.name}/agent"])
-
-
-@app.command()
-def sync() -> None:
-    """Reinstall the shared parts to the shared dir. Idempotent."""
-    config = _config()
-    provision.sync_shared(config, _say)
-    console.print(f"[green]{config.shared_dir} is current.[/green]")
+    console.print(f"run [bold]fleetix restart {person.name}[/bold] to pick it up")
 
 
 # ------------------------------------------------------------------- init
@@ -414,15 +378,13 @@ shared_dir = "/srv/fleet"
 group = "fleet"
 uid_range = [40000, 40999]
 
-docket_url = "http://127.0.0.1:9006"
-docket_socket = "/run/docket/docket.sock"
-wild_life_api_url = "http://localhost:9005"
+# Seconds before systemd starts ~/agent again after it exits. The agent is meant
+# to keep running, so this is how long a fault waits, not a schedule.
+restart_sec = 10
 
 # How a secret is read. Fleetix must not depend on Wild PC — this is the default
 # on this box, not a requirement. Anything that prints the value on stdout works.
 secret_command = "wildpc secret get {{name}}"
-
-git_owner = "{owner}"
 """
 
 
@@ -445,35 +407,94 @@ def init(
                         str(source), str(registry_path))
             _say(f"adopted {source} -> {registry_path}")
         else:
-            registry = Registry.blank(registry_path)
-            registry.save()
+            Registry.blank(registry_path).save()
             _say(f"created an empty registry at {registry_path}")
 
-    config_dir = paths.user_config_dir()
-    config_dir.mkdir(parents=True, exist_ok=True)
-    paths.user_agents_dir().mkdir(parents=True, exist_ok=True)
+    paths.user_config_dir().mkdir(parents=True, exist_ok=True)
     config_file = paths.user_config_file()
     if config_file.exists():
         _say(f"settings already at {config_file}")
     else:
-        config_file.write_text(DEFAULT_CONFIG.format(
-            registry=registry_path, owner=config.git_owner))
+        config_file.write_text(DEFAULT_CONFIG.format(registry=registry_path))
         _say(f"wrote {config_file}")
 
-    repo_agents = Path.cwd() / "agent"
-    for candidate in sorted(repo_agents.glob("*.sh")) if repo_agents.is_dir() else []:
-        if candidate.name in {"reference.sh", "docket.sh"}:
-            continue  # shipped with the package; not the operator's to keep
-        target = paths.user_agents_dir() / candidate.name
-        if not target.exists():
-            shutil.copy2(candidate, target)
-            _say(f"moved {candidate.name} -> {target}")
+    provision.ensure_shared_dir(load(), _say)
 
     console.print("\n[green]fleetix is set up.[/green] "
                   "The repo holds code; the fleet lives on the box.")
     console.print(f"  registry  {registry_path}")
     console.print(f"  settings  {config_file}")
-    console.print(f"  agents    {paths.user_agents_dir()}")
+
+
+@app.command()
+def migrate(
+    apply: bool = typer.Option(False, "--apply", help="do it; without this, only say what it would do"),
+) -> None:
+    """One-off: move principals off the retired polling shape.
+
+    Fleetix used to run each principal on a `fleet-agent.timer` that started a
+    oneshot service, which execed a docket-speaking agent that fleetix itself
+    installed under the shared dir. All three of those are gone. This converts
+    what is on the machine: the timer is removed, the unit becomes a service that
+    comes up at boot, and `~/agent` goes back to being an unarmed stub — because
+    the program it used to exec no longer exists, and a dangling exec is worse
+    than an honest blank.
+
+    Credentials, workspaces and homes are untouched. Delete this command once it
+    has been run.
+    """
+    config = _config()
+    registry = _registry(config)
+    verb = "" if apply else "[dim](would)[/dim] "
+
+    for person in registry.principals(include_retired=False):
+        name = person.name
+        if sysops.uid_of(name) is None:
+            continue
+        console.print(f"[bold]{name}[/bold] (uid {person.uid})")
+        home = Path(f"/home/{name}")
+        timer = home / f".config/systemd/user/{provision.RETIRED_TIMER}"
+        held = sysops.credential_names(name)
+
+        console.print(f"  {verb}disable and remove {provision.RETIRED_TIMER}")
+        console.print(f"  {verb}rewrite {provision.UNIT} as a service "
+                      f"(Restart=always, RestartSec={config.restart_sec})")
+        console.print(f"  {verb}replace ~/agent with the unarmed stub")
+        console.print(f"  [dim]keeping {len(held)} credential(s): {', '.join(held) or 'none'}[/dim]")
+        if not apply:
+            continue
+
+        sysops.as_user(name, "systemctl", "--user", "disable", "--now",
+                       provision.RETIRED_TIMER)
+        sysops.sudo("rm", "-f", str(timer), check=False)
+        sysops.write_privileged(
+            home / f".config/systemd/user/{provision.UNIT}",
+            provision.SERVICE_TEMPLATE.format(
+                name=name, restart_sec=config.restart_sec,
+                no_restart=provision.NO_RESTART_STATUS),
+            f"{name}:{config.group}", "0644",
+        )
+        sysops.write_privileged(home / "agent", provision.STUB.format(name=name),
+                                f"{name}:{config.group}", "0700")
+        sysops.as_user(name, "systemctl", "--user", "daemon-reload")
+        provision.enable_unit(name, _say)
+
+        # The old provisioner wrote the first secret under one hardcoded name,
+        # `WILD_LIFE_WORKER_TOKEN`, and recorded only the secret it came from —
+        # so the registry and the env file named different things and neither
+        # said both. Knowing that convention is what a one-off migration is for.
+        recorded = list(person.credentials)
+        if recorded and recorded[0] not in held and "WILD_LIFE_WORKER_TOKEN" in held:
+            recorded[0] = provision.spec("WILD_LIFE_WORKER_TOKEN", recorded[0])
+            console.print(f"  recorded {recorded[0]}")
+        registry.update(name, agent="unarmed", credentials=_inline(recorded))
+
+    console.print()
+    if apply:
+        console.print("[green]migrated.[/green] Every principal is unarmed: install an "
+                      "agent at ~/agent, then `fleetix restart <name>`.")
+    else:
+        console.print("[dim]nothing was changed — pass --apply[/dim]")
 
 
 def main() -> None:

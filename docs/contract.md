@@ -12,53 +12,79 @@ agent listens to, being work rather than housing, is not here: it is
 Every principal owns an executable **`~/agent`**, and that is what its systemd
 unit starts. Nothing else is prescribed. Substituting opencode for claude-code,
 `pi`, or something not yet written is an edit to **one file inside one
-principal's home**, made by that principal, touching nothing shared and requiring
-no change to any other agent.
+principal's home**, touching nothing shared and requiring no change to any other
+agent.
 
-`agent/reference.sh` — installed as `/srv/fleet/reference-agent` — is an agent
-that works. It is not the required one, and nothing may come to depend on it. Its
-internal `AGENT_RUNTIME=claude|opencode` switch is that script's own business —
-**a shared runner that lists the runtimes puts the choice back in one file every
-principal shares, which is what this rule exists to prevent**.
+**Fleetix ships no agent.** It writes `~/agent` exactly once, at provision time,
+as a stub that exits saying nothing is installed — and never writes it again. It
+used to ship a reference agent that spoke docket's protocol, and that was fleetix
+holding an opinion about work, which is the one thing this document says it does
+not do.
 
-`/srv/fleet/bin/` holds shared runtime binaries for convenience only: payne's home
-is `0700`, so a copy has to exist somewhere another uid can reach. An agent is
-free to ignore it and install its own runtime in its own home. Nothing checks.
+### The stub, and what an installer replaces
 
-**Where an agent program comes from.** `fleetix provision --agent <name>` searches
-the operator's `~/.config/fleetix/agents/` first and the shipped `agent/` second,
-so replacing the reference agent — or writing one that has nothing to do with
-it — never means editing this repo. How to write one is
-[agents.md](agents.md). What that resolves to is installed under
-`/srv/fleet` and named in the principal's `~/agent`, once. After that the file is
-the principal's and fleetix does not touch it again; `fleetix ls` reads it rather
-than the registry, because the registry records what was intended and that file
-records what runs.
+| | |
+|---|---|
+| path | `/home/<principal>/agent` |
+| mode / owner | `0700`, owned by the principal |
+| unarmed marker | `# fleetix:unarmed` on line 2, for as long as nothing is installed |
+| after writing | `sudo -u <principal> XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user restart fleet-agent` |
+
+That table is the whole interface. An installer does its own
+`sudo install -o <principal> -g fleet -m 0700`; there is no `fleetix arm`
+command, because the path *is* the API and a second way to write one file is a
+second thing to keep true. Fleetix reads that file for exactly two purposes: to
+report what a principal runs, and to notice the marker so an unarmed principal
+reads as new rather than broken.
+
+**What is expected of it: that it keeps running.** The unit restarts it when it
+exits. To say *don't* — the configuration is wrong and starting again will not
+help — exit **78** (`EX_CONFIG`), which the unit is told not to restart. The stub
+does exactly that, which is why an unarmed principal sits quietly in `failed`
+instead of writing to the journal every ten seconds forever.
+
+Cadence is the agent's too. **Fleetix schedules nothing.** It once ran every
+principal on a one-minute `OnCalendar`, which was an assumption that work arrives
+by polling — true of one arrangement and then a rule for everybody. A program
+that holds a connection, waits on a socket, or loops on its own is now equally at
+home.
+
+## The shared place
+
+`/srv/fleet` exists for one reason: a `0700` home is unreachable from another
+uid, so a fleet needs somewhere its members can read. Fleetix creates it
+`root:fleet 0755` and guarantees those modes — readable by every principal,
+writable by none, so nothing one principal can edit is something another
+principal runs.
+
+**Fleetix puts nothing in it.** It used to copy particular assistants' binaries
+there from a hardcoded list, which is the same mistake as shipping an agent in a
+different dimension. An agent installs its own runtime in its own home; if
+something is large enough to be worth sharing, the operator shares it. Nothing
+checks.
 
 ## What an agent may assume
 
-- `$AGENT_DIR` — its own workspace, `~/workspace`.
-- The unit supplies **only contract-level** environment: `AGENT_DIR`, the API
-  URL, and the credential file. **Runtime choice is not contract-level** — it
-  belongs in `~/agent`, or the unit decides what runs and `~/agent` decides
-  nothing. This was got wrong once and caught by a principal silently reverting
-  to the reference agent's default runtime.
-- `~/.config/fleet/env` — its credentials, mode `0600`, owned by it. Loaded by
-  the unit as `EnvironmentFile`.
+- **`~/.config/fleet/env`** — its credentials, mode `0600`, owned by it, loaded
+  by the unit as `EnvironmentFile`. What is in it was named at provision time;
+  fleetix does not know what any of it means.
+- **Its own home**, `0700`, including `~/.config`. A runtime that cannot create
+  its own state directory dies at `mkdir` the first time it is given work and not
+  one moment earlier, which is a failure that hides for days.
 - Network access to the services it is entitled to.
-- **Nothing else.** No shared filesystem, no access to another principal's home,
-  no access to the operator's home. If an agent needs source code, it clones it
-  into its own home like any other contributor.
+- **Nothing else.** No shared filesystem beyond `/srv/fleet`, no access to
+  another principal's home, no access to the operator's home. If an agent needs
+  source code, it clones it into its own home like any other contributor.
 
-That last point is not a limitation, it is the design. An agent that works from a
-clone of its own, pushing a branch to a remote, is reviewable by `git fetch`.
+That last bullet is not a limitation, it is the design. An agent that works from
+a clone of its own, pushing a branch to a remote, is reviewable by `git fetch`.
 An agent working in a worktree inside the operator's filesystem is reviewable only
 by trusting it.
 
-**Clones are per-task, not persistent.** The task names a repo; the agent clones
-it shallow into a scratch dir, works, pushes a branch, and deletes the clone.
-There is no long-lived checkout to keep in sync, and nothing accumulates in a home
-that is meant to be disposable.
+The unit supplies **no environment at all** beyond the credential file. It once
+set an API url, a workspace path and a runtime — and every one of those was
+fleetix deciding something for a program it does not understand. Anything an
+agent needs to know, it exports in `~/agent`, which is its own.
 
 **What an agent may touch is a property of its credential, not of a config file.**
 A list of permitted repos sitting in the filesystem is an instruction the agent

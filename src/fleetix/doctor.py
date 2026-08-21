@@ -2,30 +2,29 @@
 
 Not a generic health check. Every item below is either a property the design
 claims (isolation, modes, one binding per uid) or an incident that has already
-happened on this box once — a retired job re-armed by a declarative apply, a
-shared runner left installed, an agent that stopped working and told only
-`journalctl`.
+happened on this box once — a retired job re-armed by a declarative apply, a home
+whose `.config` its own principal could not write, an agent that stopped working
+and told only `journalctl`.
 
-A check reports what is, and never repairs. `fleetix sync` is where repair lives.
+A check reports what is; it never repairs. Repair is a decision.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 
 from fleetix import fleet, sysops
 from fleetix.config import Config
-from fleetix.docket import Docket
-from fleetix.provision import FORBIDDEN, RETIRED_SHARED_RUNNER
+from fleetix.provision import FORBIDDEN, RETIRED_TIMER, UNIT
 from fleetix.registry import Registry
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 
-#: How many missed ticks before an agent counts as stalled. The timer is a
-#: minute, so this is an hour of silence.
-STALL_SECONDS = 3600
+#: A unit that has restarted more than this since it last settled is looping
+#: rather than running. Not fatal — `Restart=always` is doing its job — but it is
+#: the shape of an agent that cannot start and nobody noticed.
+RESTART_ALARM = 20
 
 
 @dataclass
@@ -63,29 +62,23 @@ def _duplicate_runners(config: Config) -> Check:
 
 
 def _shared_dir(config: Config) -> list[Check]:
-    checks = []
-    stale = config.shared_dir / RETIRED_SHARED_RUNNER
-    if stale.exists():
-        checks.append(Check(
-            "shared runner", FAIL,
-            f"{stale} is installed — a shared runner that lists runtimes is what "
-            "docs/contract.md exists to forbid. `fleetix sync` removes it.",
-        ))
-    else:
-        checks.append(Check("shared runner", OK, "no shared runner installed"))
+    """The one thing fleetix guarantees about the shared place: who may write it.
 
-    drifted = []
-    for name, source in config.agents_available().items():
-        target = config.shared_dir / config.installed_name(name)
-        if not target.exists():
-            drifted.append(f"{target} missing")
-        elif target.read_bytes() != source.read_bytes():
-            drifted.append(f"{target} differs from {source}")
-    checks.append(
-        Check("shared parts", WARN, "; ".join(drifted) + " — run `fleetix sync`")
-        if drifted else Check("shared parts", OK, f"{config.shared_dir} matches source")
-    )
-    return checks
+    It exists because a 0700 home is unreachable from another uid. Root owns it
+    so that nothing one principal can edit is something another principal runs.
+    What is *in* it is not fleetix's business and is not checked.
+    """
+    stat = sysops.stat_privileged(config.shared_dir)
+    if stat is None:
+        return [Check("shared dir", WARN, f"{config.shared_dir} does not exist")]
+    mode, owner, group = stat
+    if (mode, owner, group) != ("755", "root", config.group):
+        return [Check(
+            "shared dir", FAIL,
+            f"{config.shared_dir} is {mode} {owner}:{group}, wanted 755 root:{config.group} "
+            "— a principal that can write it can change what another principal runs",
+        )]
+    return [Check("shared dir", OK, f"{config.shared_dir} is 755 root:{config.group}")]
 
 
 def _registry_vs_machine(config: Config, registry: Registry) -> list[Check]:
@@ -125,31 +118,6 @@ def _registry_vs_machine(config: Config, registry: Registry) -> list[Check]:
         else Check("next_uid", OK, f"{registry.next_uid}, past every allocation")
     )
     return checks
-
-
-def _docket(config: Config, registry: Registry, register: Docket) -> list[Check]:
-    if not register.reachable():
-        return [Check("docket", WARN, f"{config.docket_url} unreachable — "
-                                      "principals fall back to a bearer token")]
-    identities = register.identities()
-    if identities is None:
-        return [Check("docket", WARN, "could not list identities (token?)")]
-    known = {row["uid"]: row for row in identities}
-    problems = []
-    for person in registry.principals(include_retired=False):
-        row = known.get(person.uid)
-        if row is None:
-            problems.append(f"{person.name} ({person.uid}) is not registered")
-        elif row.get("revoked_at"):
-            problems.append(f"{person.name} was revoked on {row['revoked_at']}")
-    live = {person.uid for person in registry.principals(include_retired=False)}
-    for uid, row in known.items():
-        if uid not in live and not row.get("revoked_at"):
-            problems.append(f"uid {uid} ({row.get('label')}) is registered but not active here")
-    return [
-        Check("docket identities", WARN, "; ".join(problems)) if problems
-        else Check("docket identities", OK, f"{len(known)} uid bindings agree with the registry")
-    ]
 
 
 def _principal(status: fleet.Status) -> list[Check]:
@@ -200,11 +168,8 @@ def _principal(status: fleet.Status) -> list[Check]:
     # The registry records which credentials a principal was given. The env file
     # is what it actually holds. They drift, and the registry is what anyone
     # reads to answer "what can this agent reach".
-    # The first recorded credential is the *secret* holding the worker token; the
-    # env file writes it under the contract-level name WILD_LIFE_WORKER_TOKEN.
-    # Every other credential keeps its own name in both places.
     held = set(sysops.credential_names(name))
-    recorded = set(status.principal.credentials[1:]) | {"WILD_LIFE_WORKER_TOKEN"}
+    recorded = {c.partition("=")[0] for c in status.principal.credentials}
     if held and held != recorded:
         extra = ", ".join(sorted(held - recorded)) or "none"
         missing = ", ".join(sorted(recorded - held)) or "none"
@@ -217,38 +182,52 @@ def _principal(status: fleet.Status) -> list[Check]:
         checks.append(Check(f"{name}: credentials", OK,
                             f"{len(held)} credential(s), as recorded"))
 
-    if status.timer_enabled != "enabled" or not status.linger:
+    if status.unit_enabled != "enabled" or not status.linger:
         checks.append(Check(
-            f"{name}: timer", WARN,
-            f"timer {status.timer_enabled or 'unknown'}, "
-            f"linger {'on' if status.linger else 'off'} — it will not tick",
+            f"{name}: unit", WARN,
+            f"{UNIT} {status.unit_enabled or 'unknown'}, "
+            f"linger {'on' if status.linger else 'off'} — it will not come up at boot",
         ))
-    elif status.last_run is None:
-        checks.append(Check(f"{name}: ticks", WARN, "no run recorded yet"))
-    else:
-        quiet = (datetime.now(tz=timezone.utc) - status.last_run).total_seconds()
-        checks.append(
-            Check(f"{name}: ticks", WARN,
-                  f"last run {fleet.since(status.last_run)} — stalled, and a job that "
-                  "stops working tells only journalctl")
-            if quiet > STALL_SECONDS
-            else Check(f"{name}: ticks", OK, f"last run {fleet.since(status.last_run)}, "
-                                             f"result {status.last_result or 'unknown'}")
-        )
-    if status.health == "failed":
+    elif status.unarmed:
+        # Not a fault. The stub exits 78 on purpose, which puts the unit in
+        # `failed`, and calling that broken would be calling the absence of an
+        # agent a malfunction.
         checks.append(Check(
-            f"{name}: last result", FAIL,
-            f"unit is {status.service_state}, result {status.last_result} — "
+            f"{name}: agent", WARN,
+            "unarmed — nothing is installed at ~/agent yet (docs/agents.md)",
+        ))
+    elif status.health == "failed":
+        checks.append(Check(
+            f"{name}: agent", FAIL,
+            f"unit is {status.unit_state}, result {status.last_result} — "
             f"`fleetix logs {name}` says why",
+        ))
+    elif status.restarts >= RESTART_ALARM:
+        checks.append(Check(
+            f"{name}: agent", WARN,
+            f"{status.restarts} restarts — running, but not for long at a time",
+        ))
+    else:
+        checks.append(Check(
+            f"{name}: agent", OK,
+            f"{status.agent_program or 'running'}, up {fleet.uptime(status.since)}, "
+            f"{status.restarts} restart(s)",
+        ))
+
+    stale_timer = Path(f"/home/{name}/.config/systemd/user/{RETIRED_TIMER}")
+    if sysops.stat_privileged(stale_timer) is not None:
+        checks.append(Check(
+            f"{name}: stale timer", WARN,
+            f"{stale_timer} is left over from the polling shape — fleetix schedules "
+            "nothing now; the agent decides its own cadence",
         ))
     return checks
 
 
-def run(config: Config, registry: Registry, register: Docket) -> list[Check]:
+def run(config: Config, registry: Registry) -> list[Check]:
     checks: list[Check] = [_duplicate_runners(config)]
     checks += _shared_dir(config)
     checks += _registry_vs_machine(config, registry)
-    checks += _docket(config, registry, register)
-    for status in fleet.gather(config, registry, register, include_retired=False):
+    for status in fleet.gather(config, registry, include_retired=False):
         checks += _principal(status)
     return checks

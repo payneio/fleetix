@@ -103,10 +103,13 @@ def test_a_uid_cannot_be_amended(blank):
         blank.update("researcher", uid=40009)
 
 
-def test_update_records_what_docket_said(blank):
+def test_a_new_principal_is_recorded_as_unarmed(blank):
+    """Provisioning produces an account, not a working agent. The row should not
+    imply otherwise."""
     blank.allocate("researcher")
-    blank.update("researcher", docket_identity="registered (uid -> party)")
-    assert Registry.load(blank.path).get("researcher").docket_identity.startswith("registered")
+    assert blank.get("researcher").agent == "unarmed"
+    blank.update("researcher", agent="runner")
+    assert Registry.load(blank.path).get("researcher").agent == "runner"
 
 
 def test_credentials_are_names_not_values(blank):

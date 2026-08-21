@@ -12,13 +12,22 @@ verifiable credentials, ERC-8004 — is **attestation**. It has to be: it target
 multi-tenant environments where nobody owns the kernel. An Agent Card *says* what
 an agent may do, and nothing stops it doing otherwise.
 
-On a machine you own, that inverts. **A uid enforces what those protocols can only
-assert**, and journald produces provenance the agent did not write. That matters
-more than it sounds: an agent's activity log, written by the agent, is not
-evidence about that agent. `journalctl _UID=40001` is.
+On a machine you own, some of that stops being an assertion. **A uid enforces what
+an agent can reach** — another agent's home, the operator's files, its neighbour's
+credential — and journald produces provenance the agent did not write. That second
+half matters more than it sounds: an agent's activity log, written by the agent,
+is not evidence about that agent. `journalctl _UID=40001` is.
 
-Fleetix gives each agent a Unix account and gets out of the way. It does not
-hold what anyone owes anyone else.
+What a uid does *not* do here is authenticate. It used to: an agent reached
+[docket](../docket) over a unix socket and the kernel said which uid had
+connected, with no credential presented and nothing to steal. Docket dropped that
+— peer credentials needed unix accounts, worked on one machine, and decided
+nothing — so an agent now holds a token like any other client. The uid still
+decides who can *read* that token, which is not the same claim and is worth
+making accurately.
+
+Fleetix gives each agent a Unix account and gets out of the way. It does not hold
+what anyone owes anyone else, and it does not know what any agent runs.
 
 ## Four layers, and which ones are here
 
@@ -38,20 +47,24 @@ holder declines. That gap is real work and it is **not** fleetix's job.
 ## What fleetix does
 
 - **Allocates a principal** — uid from a never-reused range, home, group,
-  credential in its own file, and a `systemctl --user` instance of its own.
-- **Defines the contract** an agent listens to and reports through
-  (`docs/contract.md`).
-- **Keeps the agent substitutable.** Each principal owns `~/agent`. Swapping
-  opencode for claude-code, `pi`, or anything else is an edit to one file inside
-  one principal's home, touching nothing shared.
-- **Shows you the fleet.** One `fleetix` command joins the four things that know
-  something — the registry, `passwd`, each principal's own user manager, and the
-  register — because none of them knows enough alone.
+  credentials in its own file, and a `systemctl --user` instance of its own.
+- **Starts it when the machine starts**, and starts it again if it stops. That is
+  the whole of fleetix's involvement in when anything runs.
+- **Leaves `~/agent` to whoever installs one.** Fleetix writes it once, as a stub
+  that says nothing is installed, and never touches it again.
+- **Shows you the fleet** — one command over the registry, `passwd` and each
+  principal's own user manager, because none of them knows enough alone.
 
 ## What fleetix is not
 
-- **Not an orchestrator.** No routing, no scheduling beyond a timer, no
-  supervision beyond systemd. Nothing here decides which agent does what.
+- **Not an orchestrator.** No routing, no scheduling at all, no supervision
+  beyond systemd restarting what stopped. Nothing here decides which agent does
+  what, or when.
+- **Not an agent, and not a home for one.** Fleetix shipped a reference agent
+  once. It spoke docket's protocol, assumed work was a wild-life task, and
+  assumed the way to find work was to poll — three opinions about work living in
+  the layer that claims to have none. Docket's harness has them now, where they
+  can be argued with.
 - **Not the commitment layer.** Obligations, deadlines, declines and
   accountability belong to [docket](../docket), which is where the protocol an
   agent speaks is defined too.
@@ -77,40 +90,46 @@ holder declines. That gap is real work and it is **not** fleetix's job.
 ## The CLI
 
 ```bash
-fleetix ls [--watch]      the fleet: agent, state, last run, inbox
-fleetix show <name>       one principal: row, agent, unit, inbox, journal
-fleetix logs <name> -f    journalctl _UID=<uid>
-fleetix inbox [name]      what the register says it has been offered and taken
-fleetix doctor            the checks below
+fleetix ls [--watch] [--json]   the fleet: what runs, whether it is up, how often it restarts
+fleetix show <name>             one principal: row, agent, unit, journal
+fleetix logs <name> -f          journalctl _UID=<uid>
+fleetix doctor                  the checks below
 
-fleetix provision <name> --secret <SECRET> --party <person-id> [--plan]
+fleetix provision <name> --secret NAME=SECRET [--principal-id <id>] [--plan]
 fleetix retire <name> [--purge-home]
-fleetix run|pause|resume|edit <name>
-fleetix sync              reinstall the shared parts
+fleetix restart|pause|resume|edit <name>
 ```
 
+A freshly provisioned principal is **unarmed**: it has a uid, a home, its
+credentials and a unit that comes up at boot, and `~/agent` is a stub that exits
+saying nothing is installed. Installing an agent is a separate, deliberate step,
+and `ls` says plainly which principals are waiting for one.
+
+`fleetix ls --json` is the join key for anything that knows about work. Fleetix
+does not: ask whatever the agent talks to.
+
 `fleetix doctor` checks what has actually gone wrong here, not a generic
-checklist: a retired Wild PC job re-armed by a later `apply`, a shared runner left
-installed, a registry that disagrees with `passwd`, a uid about to be reused, an
-isolation claim nobody re-tested, an agent that stopped ticking and told only
-`journalctl`.
+checklist: a retired Wild PC job re-armed by a later `apply`, a registry that
+disagrees with `passwd`, a uid about to be reused, an isolation claim nobody
+re-tested, a home whose `.config` its own principal cannot write, an agent
+restarting more than it is running.
 
 Two things it will not do. It never frees a uid — there is no flag, and `retire`
-sets `valid_to` and keeps the row. And it never invents what an agent runs:
-`ls` reads `~/agent` rather than the registry's prose, because the principal owns
-that file and may have changed it.
+sets `valid_to` and keeps the row. And it never invents what an agent runs: `ls`
+reads `~/agent`, because that file is the principal's and whoever armed it wrote
+it.
 
 ## The repo
 
 | path | what |
 |---|---|
 | `src/fleetix/` | the CLI: registry, provisioning, the join, the checks |
-| `agent/reference.sh` | an agent that works. Not the required one. |
-| `agent/docket.sh` | the inbox library both agents source |
 | `docs/uid-policy.md` | why uids are never reused, and the allocation rule |
-| `docs/contract.md` | what a principal may assume; why `~/agent` is its own |
-| `docs/agents.md` | writing an agent — Claude Code, opencode, pi, OpenClaw, Amplifier Agent |
+| `docs/contract.md` | what a principal may assume; the `~/agent` stub an installer replaces |
+| `docs/agents.md` | what a home has to give a runtime before anything will start |
 | `docs/cli.md` | the command reference |
+
+There is no `agent/` directory. That is the point of the last two months of it.
 
 ## The fleet
 
@@ -120,8 +139,7 @@ The repo is code. The fleet is on the box, in the ordinary places:
 |---|---|
 | `/var/lib/fleetix/principals.yaml` | the registry — every principal ever allocated, including retired ones |
 | `~/.config/fleetix/config.toml` | the operator's settings; `/etc/fleetix/config.toml` may set machine defaults |
-| `~/.config/fleetix/agents/` | the operator's agent programs, searched before the shipped ones |
-| `/srv/fleet/` | the shared parts — a `0700` home is unreachable from another uid |
+| `/srv/fleet/` | somewhere every principal can read, because a `0700` home is unreachable from another uid. Fleetix owns its modes and puts nothing in it |
 | `/home/<name>/` | the principal's own |
 
 That split is the point. A uid is a fact about this machine, not a preference of
@@ -133,23 +151,28 @@ somewhere else should get you a program, not somebody else's three principals.
 ```
 /home/<name>/
   agent                  the executable its unit starts — the principal's own
-  workspace/             where it works ($AGENT_DIR)
   .config/fleet/env      its credentials, 0600, its own
-  .config/systemd/user/  fleet-agent.{service,timer}
+  .config/systemd/user/  fleet-agent.service
 ```
 
 Home is `0700`: no principal may read another's, and the operator cannot read one
-without `sudo`.
+without `sudo`. `~/.config` is the principal's too — a runtime that cannot create
+its own state directory dies at `mkdir` the first time it is given work, and not
+one moment earlier.
+
+Anything else in there was put there by whoever armed it.
 
 ## Status
 
-All three principals have their own uid — `researcher` (40001),
-`planner` (40002), `coder` (40003). Nothing runs as `payne` any more.
+Three principals with their own uids — `researcher` (40001), `planner` (40002),
+`coder` (40003) — all currently **unarmed**: accounts, homes, credentials and
+units, waiting for someone to install an agent at `~/agent`. Docket's harness is
+the intended one.
 
-40004 is spent: a throwaway `probe` principal, provisioned and retired the same
-day to exercise the provisioner end to end. Its row stays in the registry and its
-uid will never be handed out again, which is the policy behaving as written
-rather than an accident.
+40004 is spent: a throwaway `probe`, provisioned and retired the same day to
+exercise the provisioner end to end. Its row stays and its uid will never be
+handed out again, which is the policy behaving as written rather than an
+accident.
 
 ```bash
 uv sync && uv run fleetix init    # adopt an existing principals.yaml

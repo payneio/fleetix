@@ -3,11 +3,14 @@
 **Fleetix gives an agent somewhere to run and an identity to run as. The CLI is
 how the operator arranges that and how they see what came of it.**
 
-Four things on this box know something about a principal and none of them knows
-enough alone: the registry says what was intended, `passwd` says what exists,
-each principal's own systemd user manager says whether it is ticking, and
-[docket](../../docket/docs/protocol.md) says what it has been offered. Every
+Three things on this box know something about a principal and none of them knows
+enough alone: the registry says what was intended, `passwd` says what exists, and
+each principal's own systemd user manager says whether it is running. Every
 command below reads the same join.
+
+What an agent is *doing* is not here and cannot be — fleetix does not know what
+work is. `fleetix ls --json` is the key to join on; ask whatever the agent talks
+to for the rest.
 
 ## Setup
 
@@ -18,61 +21,66 @@ uv run fleetix ls
 ```
 
 `init` adopts an existing `principals.yaml` if it finds one in the working
-directory, and copies any agent programs that are not the shipped ones into
-`~/.config/fleetix/agents/`. It is idempotent and never overwrites a registry.
+directory, and creates `/srv/fleet` with the modes fleetix guarantees. It is
+idempotent and never overwrites a registry.
 
 ## Looking
 
 | command | what |
 |---|---|
-| `fleetix ls [--watch] [--all]` | one row per principal: agent, state, last run, inbox. `--all` includes retired rows |
-| `fleetix show <name>` | the row, the credential *names*, what `~/agent` runs, the unit, the inbox, the last ten journal lines |
+| `fleetix ls [--watch] [--all] [--json]` | one row per principal: what it runs, whether it is up, how long for, how often it has restarted |
+| `fleetix show <name>` | the row, the credential *names*, what `~/agent` runs, the unit, the last ten journal lines |
 | `fleetix logs <name> [-f] [-n N]` | `journalctl _UID=<uid>` — provenance the agent did not write |
-| `fleetix inbox [name]` | open entries where this principal is the delegate |
 | `fleetix doctor` | see below |
 
 The journal needs only the `adm` group. Anything that looks *inside* a home needs
 `sudo`, because the home is `0700` and the operator not being able to read it by
 accident is the property the design is built on.
 
-`ls` reads what each `~/agent` actually execs. The registry's `agent` field is
-prose written when the principal was provisioned; the file is the principal's own
-and it may have changed it. Showing the prose would be showing a wish.
+`ls` reads what each `~/agent` actually execs, and reports **`unarmed`** when it
+finds fleetix's own stub still there. The registry cannot answer this: it records
+what was intended at provision time, and that file is the principal's, written by
+whoever installed an agent. Showing the registry would be showing a wish.
 
-The inbox columns keep `offered` and `accepted` apart. One is work that has not
-been answered; the other is a promise the agent has made. Collapsing them into a
-count would hide the distinction the protocol exists for.
+A principal whose stub is intact sits in `failed` as far as systemd is concerned
+— the stub exits 78 on purpose. `unarmed` outranks that, because reporting the
+absence of an agent as a broken one is not useful.
 
 ## Changing
 
 | command | what |
 |---|---|
-| `fleetix provision <name> --secret <SECRET> [--extra <SECRET>...] [--agent <name>] [--party <person-id>] [--plan]` | a uid, a home, a credential, a user manager, and the registry row |
+| `fleetix provision <name> --secret NAME=SECRET ... [--principal-id <id>] [--restart-sec N] [--plan]` | a uid, a home, credentials, a unit, an unarmed stub, and the registry row |
 | `fleetix retire <name> [--purge-home]` | stops it and sets `valid_to`. The uid stays |
-| `fleetix run <name>` | tick now instead of waiting for the timer |
-| `fleetix pause` / `resume <name>` | its timer off and on; account and credential untouched |
+| `fleetix restart <name>` | start `~/agent` again — after installing one, or to pick up an edit |
+| `fleetix pause` / `resume <name>` | off and on, across reboots; account and credential untouched |
 | `fleetix edit <name>` | `$EDITOR` on its `~/agent`, as that principal |
-| `fleetix sync` | reinstall the shared parts to `/srv/fleet` |
 
-`--agent` names a program in `~/.config/fleetix/agents/` or one shipped with
-fleetix. Writing one — and what each runtime needs from a home that starts empty
-— is [agents.md](agents.md).
+`--secret` is `NAME=SECRET`: the variable the agent reads, and the secret it is
+fetched from. Give one name when they are the same. Both are recorded, so the
+registry answers "what can this reach" and "where do I rotate it" — it answered
+neither while the variable name was hardcoded.
 
 `provision` checks everything it can before it takes a uid — the name is free,
-the agent resolves, every named secret reads back non-empty — because a uid spent
-on a run that failed at step three is spent forever. `--plan` prints the steps
-and changes nothing.
+every named secret reads back non-empty — because a uid spent on a run that
+failed at step three is spent forever. `--plan` prints the steps and changes
+nothing.
 
-It also waits for the principal's user manager before arming the timer, and then
-checks that the timer actually armed. `loginctl enable-linger` returns before
+It also waits for the principal's user manager before enabling the unit, and then
+reads back what `enable` actually did. `loginctl enable-linger` returns before
 `/run/user/<uid>` exists, and `systemctl --user enable` reports a missing bus and
-carries on — so without both steps a principal ends up provisioned, lingering,
-credentialed and never once ticking. That is what happened the first time this
+exits 0 — so without both steps a principal ends up provisioned, lingering,
+credentialed and never once started. That is what happened the first time this
 was run, and `fleetix ls` is what said so.
 
-`--party` is the Wild Life Person id the principal acts as. Without it, docket has
-no ticket to write and the principal has no way to reach docket at all
-like anything off-box. That is allowed, and `--force` says so out loud.
+`--principal-id` is the identity this uid is a binding of. Fleetix records it and
+does nothing else with it: whether anything else in the world recognises that
+identity, and how, is not fleetix's question.
+
+**Provisioning does not give you a working agent**, and is not meant to. It gives
+you an account with `~/agent` stubbed; installing something there is the next,
+separate step. See [agents.md](agents.md) and
+[contract.md](contract.md#the-stub-and-what-an-installer-replaces).
 
 There is no flag that frees a uid, and there will not be one. See
 [uid-policy.md](uid-policy.md).
@@ -85,16 +93,17 @@ something that has already happened here once.
 | check | why |
 |---|---|
 | duplicate runners | a `wildpc disable` is undone by the next `apply`; two runners then polled one inbox and a 404 body counted as one item of work |
-| shared runner | a runner that lists runtimes puts the choice back in one file every principal shares — what `contract.md` exists to forbid |
-| shared parts | `/srv/fleet` drifted from source; `fleetix sync` fixes it |
+| shared dir | `/srv/fleet` is `root:fleet 0755` — a principal that can write it can change what another principal runs |
 | accounts / unregistered accounts / uid bindings | the registry and `passwd` disagree, or a uid in range belongs to nobody |
 | next_uid | a uid is about to be reused |
-| docket credentials | a principal has no live credential, or holds one for a party the registry does not agree with |
 | isolation | each principal is re-tested against `/home/payne`, the secrets store and `/data` |
 | modes | home `0700`, credential `0600`, `~/agent` `0700`, all owned by the principal |
-| ticks | an agent that stopped working and told only `journalctl` |
+| own config | `~/.config` is writable by its principal — a runtime that cannot create its own state dies at `mkdir`, days after provisioning |
+| credentials | the registry and the env file name the same things |
+| agent | unarmed, failed, or restarting more than it runs |
+| stale timer | a `fleet-agent.timer` left from the polling shape; fleetix schedules nothing now |
 
-Doctor reports; it never repairs. Repair is `fleetix sync`, or a decision.
+Doctor reports; it never repairs. Repair is a decision.
 
 ## Settings
 
@@ -102,16 +111,17 @@ Doctor reports; it never repairs. Repair is `fleetix sync`, or a decision.
 `FLEETIX_*` in the environment overrides both.
 
 ```toml
-registry_path     = "/var/lib/fleetix/principals.yaml"
-shared_dir        = "/srv/fleet"
-group             = "fleet"
-uid_range         = [40000, 40999]
-docket_url        = "http://127.0.0.1:9006"
-docket_url        = "http://127.0.0.1:9006"
-wild_life_api_url = "http://localhost:9005"
-secret_command    = "wildpc secret get {name}"
-git_owner         = "payneio"
+registry_path  = "/var/lib/fleetix/principals.yaml"
+shared_dir     = "/srv/fleet"
+group          = "fleet"
+uid_range      = [40000, 40999]
+restart_sec    = 10
+secret_command = "wildpc secret get {name}"
 ```
+
+There is deliberately no url, no port and no runtime in that list. Fleetix does
+not know what an agent talks to or what it is written in, and a setting is a way
+of knowing.
 
 `secret_command` is the one worth explaining. The shell provisioner called
 `wildpc secret get` directly, and Wild PC's own rule is that a program must not

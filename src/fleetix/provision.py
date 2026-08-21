@@ -1,9 +1,12 @@
 """Giving a principal a uid, a home, a credential and a user manager — and taking
 it away again without freeing the uid.
 
-A port of `bin/fleetix-provision`, step for step, with its reasons kept: they are
-the record of what went wrong the first time. What is new is that the uid is not
-an argument any more. It comes from `registry.allocate()`, which checks the
+What provisioning produces is an account that comes up when the machine does and
+runs `~/agent`. It does not produce a working agent: `~/agent` is written once,
+as a stub that says so, and whoever installs an agent replaces it. Fleetix never
+writes that file again.
+
+The uid is not an argument. It comes from `registry.allocate()`, which checks the
 registry and `passwd` and bumps `next_uid` in the same write — so the policy in
 `docs/uid-policy.md` no longer depends on the operator remembering it.
 """
@@ -15,15 +18,9 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from fleetix import paths, sysops
+from fleetix import sysops
 from fleetix.config import Config
-from fleetix.docket import Docket
 from fleetix.registry import Principal, Registry
-
-#: The runner the retired Wild PC jobs used: one shared script that knew every
-#: runtime. `docs/contract.md` exists to forbid exactly that, and a copy left
-#: installed is an invitation to depend on it again.
-RETIRED_SHARED_RUNNER = "run-agent.sh"
 
 Emit = Callable[[str], None]
 
@@ -32,98 +29,102 @@ def _noop(_: str) -> None:
     return None
 
 
-AGENT_TEMPLATE = """\
+#: Exit 78 is EX_CONFIG, and the unit treats it as "do not bother restarting me".
+#: The unarmed stub uses it, and an agent that finds its own configuration broken
+#: should too. Rate cannot tell a crash loop from a healthy one: a restart is
+#: paced by RestartSec either way, so an agent that dies instantly and one that
+#: polls every minute look identical to a start limiter. The exit code can.
+NO_RESTART_STATUS = 78
+
+#: On line 2 of `~/agent` for as long as nothing has been installed there. It is
+#: how `fleetix ls` tells a principal nobody has armed yet from one that is
+#: broken, and how an installer can tell it is not about to overwrite somebody's
+#: work. Fleetix looks for it and never for anything else in that file.
+UNARMED_MARKER = "# fleetix:unarmed"
+
+#: Exits 78 (EX_CONFIG), which the unit is told not to restart. A stub that slept
+#: would look like a working agent; one that exited 1 would be restarted every
+#: RestartSec forever, writing to the journal and doing nothing. Neither is
+#: honest. This stops, and stays stopped, and says why.
+STUB = f"""\
 #!/usr/bin/env bash
-# The agent for {name}.
+{UNARMED_MARKER}
+# No agent installed for {{name}}. This file is yours — replace it.
 #
-# fleetix says what work arrives and how it is reported (docs/contract.md).
-# *This file* decides what actually runs — which is why the runtime is chosen
-# here and not in the systemd unit. Substituting opencode for claude-code, pi, or
-# anything else is an edit to this file, touching nothing shared.
-export AGENT_RUNTIME={runtime}
-export AGENT_MODEL={model}
-exec {program} {name}
+# It is what the unit starts, and it is expected to keep running: if it exits it
+# is started again after RestartSec. Exit {NO_RESTART_STATUS} to say "do not
+# bother" — that is what the line below does, which is why an unarmed principal
+# stops instead of looping. Whatever you put here decides everything fleetix
+# does not: what runs, what it talks to, and how often.
+#
+# See fleetix docs/agents.md.
+echo "no agent installed for {{name}}: replace ~/agent" >&2
+exit {NO_RESTART_STATUS}
 """
 
+#: Contract-level and nothing else: the credential file, and the program. No
+#: `Environment=` — every URL, directory and runtime choice belongs in `~/agent`,
+#: which is the principal's. The unit deciding any of it is the mistake this
+#: whole design exists to avoid.
 SERVICE_TEMPLATE = """\
 [Unit]
-Description=Fleetix principal {name} — answer the inbox, run when there is work
+Description=Fleetix principal {name}
+# A backstop for an agent that dies for some *other* reason. Wide enough that a
+# program using the restart as its schedule never trips it, tight enough that
+# something failing every {restart_sec}s stops within minutes instead of writing
+# to the journal forever. An agent nobody can see stop is the oldest scar here.
+StartLimitIntervalSec=600
+StartLimitBurst=20
 
 [Service]
-Type=oneshot
 EnvironmentFile=%h/.config/fleet/env
-Environment=AGENT_DIR=%h/workspace
-Environment=WILD_LIFE_API_URL={api_url}
-Environment=DOCKET_SOCK={docket_socket}
 ExecStart=%h/agent
+Restart=always
+RestartSec={restart_sec}
+RestartPreventExitStatus={no_restart}
 NoNewPrivileges=true
 PrivateTmp=true
-"""
-
-TIMER_TEMPLATE = """\
-[Unit]
-Description=Fleetix principal tick
-
-[Timer]
-OnCalendar={schedule}
-AccuracySec=10s
 
 [Install]
-WantedBy=timers.target
+WantedBy=default.target
 """
+
+UNIT = "fleet-agent.service"
+#: Retired with the timer it armed. Removed from a principal's home on migration.
+RETIRED_TIMER = "fleet-agent.timer"
 
 #: Paths a principal must not be able to read. Checked at provision time and by
 #: `fleetix doctor` — an isolation claim nobody re-tests is an assumption.
 FORBIDDEN = ("/home/payne", "/home/payne/.wildpc/secrets", "/data")
 
 
-def sync_shared(config: Config, emit: Emit = _noop) -> None:
-    """Install the shared parts. Idempotent; safe to run any day.
+def spec(variable: str, secret: str) -> str:
+    """How a credential is recorded: the variable, and the secret behind it.
 
-    They live outside every home because a 0700 home is unreachable from another
-    uid — that is the only reason `/srv/fleet` exists.
+    `ANTHROPIC_API_KEY` when they are the same name, `DOCKET_TICKET=AGENT_X_TICKET`
+    when they are not. The registry answers both "what can this agent reach" and
+    "where do I go to rotate it", and one of those was unanswerable when the
+    variable name was hardcoded.
     """
-    shared = config.shared_dir
+    return secret if variable == secret else f"{variable}={secret}"
+
+
+def is_unarmed(agent_file: str | None) -> bool:
+    return bool(agent_file) and UNARMED_MARKER in agent_file
+
+
+def ensure_shared_dir(config: Config, emit: Emit = _noop) -> None:
+    """A place every principal can read, and none can write.
+
+    That is the whole of it. A 0700 home is unreachable from another uid, so a
+    fleet needs somewhere shared; root owns it so nothing one principal edits is
+    something another principal runs. Fleetix puts nothing in it.
+    """
     if not sysops.group_exists(config.group):
         sysops.sudo("groupadd", "-g", str(config.gid), config.group)
         emit(f"created group {config.group} (gid {config.gid})")
     sysops.sudo("install", "-d", "-o", "root", "-g", config.group, "-m", "0755",
-                str(shared), str(shared / "bin"))
-
-    for name, source in config.agents_available().items():
-        target = shared / config.installed_name(name)
-        sysops.sudo("install", "-o", "root", "-g", config.group, "-m", "0755",
-                    str(source), str(target))
-        emit(f"installed {source} -> {target}")
-
-    # The inbox library both agents source. Not an agent, so it is installed
-    # 0644 and by name rather than through the agent search path.
-    library = next(
-        (d / "docket.sh" for d in (paths.user_agents_dir(), paths.package_agents_dir())
-         if (d / "docket.sh").is_file()),
-        None,
-    )
-    if library is None:
-        raise sysops.Denied("docket.sh not found on the agent search path")
-    sysops.sudo("install", "-o", "root", "-g", config.group, "-m", "0644",
-                str(library), str(shared / "docket.sh"))
-    emit(f"installed {library} -> {shared / 'docket.sh'}")
-
-    for runtime in config.runtime_binaries:
-        source = Path(runtime).expanduser()
-        if not source.is_file():
-            continue
-        target = shared / "bin" / source.name
-        # Copied, not symlinked: a symlink cannot resolve through a 0700 parent.
-        if not target.exists():
-            sysops.sudo("install", "-o", "root", "-g", config.group, "-m", "0755",
-                        str(source), str(target))
-            emit(f"installed runtime {source.name}")
-
-    stale = shared / RETIRED_SHARED_RUNNER
-    if stale.exists():
-        sysops.sudo("rm", "-f", str(stale))
-        emit(f"removed {stale} — the shared runner the contract forbids")
+                str(config.shared_dir))
 
 
 @dataclass
@@ -131,16 +132,16 @@ class Provisioner:
     config: Config
     registry: Registry
     name: str
-    token_secret: str
-    extra_secrets: list[str] = field(default_factory=list)
-    agent: str = "reference"
-    runtime: str = "claude"
-    model: str = "sonnet"
-    party_person_id: str | None = None
-    schedule: str = "*:0/1"
-    workspace_src: Path | None = None
+    #: (variable name, secret name) pairs — see config.parse_secret.
+    secrets: list[tuple[str, str]] = field(default_factory=list)
+    principal_id: str | None = None
+    restart_sec: int | None = None
     notes: str | None = None
     emit: Emit = _noop
+
+    @property
+    def _restart_sec(self) -> int:
+        return self.restart_sec if self.restart_sec is not None else self.config.restart_sec
 
     # ------------------------------------------------------------ pre-flight
 
@@ -155,41 +156,28 @@ class Provisioner:
             problems.append(f"{self.name} is already in the registry")
         if sysops.uid_of(self.name) is not None:
             problems.append(f"an account named {self.name} already exists")
-        try:
-            self.config.agent_source(self.agent)
-        except FileNotFoundError as exc:
-            problems.append(str(exc))
-        for secret in [self.token_secret, *self.extra_secrets]:
+        for _, secret in self.secrets:
             try:
                 self.config.secret(secret)
             except RuntimeError as exc:
                 problems.append(str(exc))
-        if not self.party_person_id:
-            problems.append(
-                "no --party given: docket cannot bind this uid to a party, and the "
-                "principal will have to present a token like anything off-box "
-                "(not fatal — pass --force to accept it)"
-            )
         return problems
 
     def describe(self) -> list[str]:
         """What a run would do, in order. `--plan` prints this and stops."""
         uid = self.registry.next_uid
         home = f"/home/{self.name}"
-        program = self.config.shared_dir / self.config.installed_name(self.agent)
+        names = ", ".join(name for name, _ in self.secrets) or "none"
         return [
-            f"install shared parts to {self.config.shared_dir} (group {self.config.group})",
+            f"ensure {self.config.shared_dir} exists (root:{self.config.group} 0755)",
             f"allocate uid {uid} to {self.name} and bump next_uid to {uid + 1}",
             f"useradd -u {uid} -g {self.config.group} -m -d {home}",
             f"chmod 0700 {home}; loginctl enable-linger {self.name}",
-            f"write {home}/.config/fleet/env 0600 with "
-            f"{', '.join(['WILD_LIFE_WORKER_TOKEN', *self.extra_secrets])}",
-            f"create {home}/workspace"
-            + (f" from {self.workspace_src}" if self.workspace_src else ""),
-            f"write {home}/agent execing {program} (runtime {self.runtime}, model {self.model})",
-            f"write {home}/.config/systemd/user/fleet-agent.{{service,timer}} ({self.schedule})",
-            f"register uid {uid} with docket as wild-life:person:{self.party_person_id or '<none>'}",
-            f"enable and start fleet-agent.timer as {self.name}",
+            f"write {home}/.config/fleet/env 0600 with {names}",
+            f"write {home}/agent 0700 — an unarmed stub; replace it to install an agent",
+            f"write {home}/.config/systemd/user/{UNIT} (Restart=always, "
+            f"RestartSec={self._restart_sec}, WantedBy=default.target)",
+            f"enable and start {UNIT} as {self.name}",
             "verify isolation: " + ", ".join(FORBIDDEN),
         ]
 
@@ -198,22 +186,18 @@ class Provisioner:
     def run(self) -> Principal:
         cfg, name = self.config, self.name
         home = Path(f"/home/{name}")
-        source = cfg.agent_source(self.agent)
-        program = cfg.shared_dir / cfg.installed_name(self.agent)
 
         # Credentials are read before the account exists: a failure here should
         # not leave a half-provisioned principal behind.
-        secrets = {"WILD_LIFE_WORKER_TOKEN": cfg.secret(self.token_secret)}
-        for secret in self.extra_secrets:
-            secrets[secret] = cfg.secret(secret)
+        values = {var: cfg.secret(secret) for var, secret in self.secrets}
 
-        sync_shared(cfg, self.emit)
+        ensure_shared_dir(cfg, self.emit)
 
         uid = self.registry.allocate(
             name,
-            principal_id=self.party_person_id,
-            agent=f"{source.name} ({self.runtime}, {self.model}) — answers its docket inbox",
-            credentials=[self.token_secret, *self.extra_secrets],
+            principal_id=self.principal_id,
+            agent="unarmed",
+            credentials=[spec(var, name) for var, name in self.secrets],
             notes=self.notes,
             uid_min=cfg.uid_min,
             uid_max=cfg.uid_max,
@@ -227,75 +211,13 @@ class Provisioner:
         sysops.sudo("loginctl", "enable-linger", name)  # its own `systemctl --user`
         self.emit(f"principal {name} (uid {uid}), home 0700, lingering")
 
-        # `install -d` makes missing parents as root; without this the principal
-        # cannot create anything of its own under ~/.config, which is not what a
-        # home that belongs to it means.
-        sysops.sudo("install", "-d", "-o", name, "-g", cfg.group, "-m", "0755",
-                    str(home / ".config"))
-        sysops.sudo("install", "-d", "-o", name, "-g", cfg.group, "-m", "0700",
-                    str(home / ".config/fleet"))
-        sysops.write_privileged(
-            home / ".config/fleet/env",
-            "".join(f"{key}={value}\n" for key, value in secrets.items()),
-            f"{name}:{cfg.group}",
-            "0600",
-        )
-        self.emit(f"credentials — its own file, 0600: {', '.join(secrets)}")
-
-        if self.workspace_src and not (home / "workspace").exists():
-            sysops.sudo("cp", "-a", str(self.workspace_src), str(home / "workspace"))
-            sysops.sudo("rm", "-f", str(home / "workspace/.lock"))
-        else:
-            sysops.sudo("install", "-d", str(home / "workspace"))
-        sysops.sudo("chown", "-R", f"{name}:{cfg.group}", str(home / "workspace"))
-        sysops.sudo("chmod", "-R", "go-rwx", str(home / "workspace"))
-        self.emit(f"workspace -> {home}/workspace")
-
-        # The principal's own file. Written once; never touched again — what runs
-        # is decided here, not by the unit.
-        sysops.write_privileged(
-            home / "agent",
-            AGENT_TEMPLATE.format(name=name, runtime=self.runtime, model=self.model,
-                                  program=program),
-            f"{name}:{cfg.group}",
-            "0700",
-        )
-        self.emit(f"agent -> {home}/agent (execs {program})")
-
-        sysops.sudo("install", "-d", "-o", name, "-g", cfg.group, "-m", "0700",
-                    str(home / ".config/systemd/user"))
-        # Contract-level environment ONLY. Nothing here may decide what runs.
-        sysops.write_privileged(
-            home / ".config/systemd/user/fleet-agent.service",
-            SERVICE_TEMPLATE.format(name=name, api_url=cfg.wild_life_api_url,
-                                    docket_socket=cfg.docket_socket),
-            f"{name}:{cfg.group}", "0644",
-        )
-        sysops.write_privileged(
-            home / ".config/systemd/user/fleet-agent.timer",
-            TIMER_TEMPLATE.format(schedule=self.schedule),
-            f"{name}:{cfg.group}", "0644",
-        )
-        self.emit("its own systemd user manager")
-
-        self.register_with_docket(uid)
+        write_home(name, cfg.group, home, values, self._restart_sec, self.emit)
 
         if not sysops.await_user_manager(name):
-            self.emit(f"!! {name}'s user manager did not come up — the timer is not "
-                      f"armed. Fix and run: fleetix resume {name}")
+            self.emit(f"!! {name}'s user manager did not come up — nothing is armed. "
+                      f"Fix, then: fleetix resume {name}")
         else:
-            sysops.as_user(name, "systemctl", "--user", "daemon-reload")
-            enabled = sysops.as_user(
-                name, "systemctl", "--user", "enable", "--now", "fleet-agent.timer")
-            # Checked, not assumed: `enable` prints its failure and exits 0 when
-            # the bus is missing, which is how a principal comes to exist,
-            # linger, and never tick.
-            armed = sysops.systemd_show(name, "fleet-agent.timer", "ActiveState")
-            if not enabled.ok or armed.get("ActiveState") != "active":
-                self.emit(f"!! the timer did not arm ({enabled.err or armed}) — "
-                          f"run: fleetix resume {name}")
-            else:
-                self.emit(f"started under uid {uid}; ticking on {self.schedule}")
+            enable_unit(name, self.emit)
 
         for path in FORBIDDEN:
             if sysops.is_readable_by(name, path):
@@ -307,73 +229,59 @@ class Provisioner:
         assert person is not None
         return person
 
-    def register_with_docket(self, uid: int) -> None:
-        """Tell docket which party this uid is.
 
-        Best-effort by design: fleetix does not depend on docket, and a principal
-        that cannot be registered still runs — it simply has no identity docket
-        will vouch for, and must present a token like anything off-box.
-        """
-        if not self.party_person_id:
-            self.emit("no party id — skipped docket registration")
-            return
-        register = Docket(self.config)
-        token = register.token()
-        if token is None:
-            self.emit("no docket token — skipped registration")
-            return
-        import httpx
+def write_home(
+    name: str,
+    group: str,
+    home: Path,
+    secrets: dict[str, str],
+    restart_sec: int,
+    emit: Emit = _noop,
+) -> None:
+    """The four things fleetix puts in a home: config dir, credentials, stub, unit."""
+    # `install -d` makes missing parents as root; without this the principal
+    # cannot create anything of its own under ~/.config, and its runtime dies at
+    # mkdir the first time it is given work and not one moment earlier.
+    sysops.sudo("install", "-d", "-o", name, "-g", group, "-m", "0755",
+                str(home / ".config"))
+    sysops.sudo("install", "-d", "-o", name, "-g", group, "-m", "0700",
+                str(home / ".config/fleet"))
+    sysops.write_privileged(
+        home / ".config/fleet/env",
+        "".join(f"{key}={value}\n" for key, value in secrets.items()),
+        f"{name}:{group}", "0600",
+    )
+    emit(f"credentials — its own file, 0600: {', '.join(secrets) or 'none'}")
 
-        try:
-            response = httpx.put(
-                f"{self.config.docket_url}/identities/{uid}",
-                headers={"Authorization": f"Bearer {token}"},
-                json={"uid": uid, "party": f"wild-life:person:{self.party_person_id}",
-                      "label": self.name},
-                timeout=5.0,
-            )
-        except httpx.HTTPError:
-            self.emit("docket unreachable — principal will need a token instead")
-            return
-        if response.status_code == 200:
-            self.registry.update(self.name, docket_identity="registered (uid -> party)")
-            self.emit(f"registered with docket as wild-life:person:{self.party_person_id}")
-        else:
-            self.emit(f"docket refused the registration ({response.status_code})")
+    sysops.write_privileged(home / "agent", STUB.format(name=name), f"{name}:{group}", "0700")
+    emit(f"agent -> {home}/agent — unarmed. Replace it to install an agent.")
+
+    sysops.sudo("install", "-d", "-o", name, "-g", group, "-m", "0700",
+                str(home / ".config/systemd/user"))
+    sysops.write_privileged(
+        home / f".config/systemd/user/{UNIT}",
+        SERVICE_TEMPLATE.format(name=name, restart_sec=restart_sec,
+                                no_restart=NO_RESTART_STATUS),
+        f"{name}:{group}", "0644",
+    )
+    emit(f"its own systemd user manager (Restart=always, RestartSec={restart_sec})")
 
 
-def revoke_with_docket(config: Config, uid: int, emit: Emit = _noop) -> str:
-    """Tell docket the binding has ended.
+def enable_unit(name: str, emit: Emit = _noop) -> None:
+    """Arm the unit at boot and start it now.
 
-    Docket revokes rather than deletes, for the same reason fleetix keeps the row:
-    a move made in the past should still resolve to who made it. Leaving the
-    binding live instead would let a uid that no longer exists — or, one day, a
-    different account holding that number — still resolve to this party.
+    `enable` prints its failure and exits 0 when the bus is missing, so what it
+    did is read back rather than assumed — that is how a principal came to exist,
+    linger, and never once run.
     """
-    register = Docket(config)
-    token = register.token()
-    if token is None:
-        emit("no docket token — the uid binding was left in place")
-        return "left registered (no token)"
-    import httpx
-
-    try:
-        response = httpx.delete(
-            f"{config.docket_url}/identities/{uid}",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=5.0,
-        )
-    except httpx.HTTPError:
-        emit("docket unreachable — revoke the uid binding by hand")
-        return "left registered (docket unreachable)"
-    if response.status_code == 200:
-        emit(f"docket revoked the binding for uid {uid}")
-        return "revoked"
-    if response.status_code == 404:
-        emit("docket had no binding for this uid")
-        return "never registered"
-    emit(f"docket refused the revocation ({response.status_code})")
-    return f"left registered (docket said {response.status_code})"
+    sysops.as_user(name, "systemctl", "--user", "daemon-reload")
+    result = sysops.as_user(name, "systemctl", "--user", "enable", "--now", UNIT)
+    state = sysops.systemd_show(name, UNIT, "UnitFileState")
+    if not result.ok or state.get("UnitFileState") != "enabled":
+        emit(f"!! {UNIT} did not enable ({result.err or state}) — "
+             f"run: fleetix resume {name}")
+    else:
+        emit(f"{UNIT} enabled; it comes up with the machine")
 
 
 def retire(
@@ -391,22 +299,31 @@ def retire(
         raise sysops.Denied(f"no such principal in the registry: {name}")
 
     if sysops.uid_of(name) is not None:
-        sysops.as_user(name, "systemctl", "--user", "disable", "--now", "fleet-agent.timer")
+        sysops.as_user(name, "systemctl", "--user", "disable", "--now", UNIT)
         sysops.sudo("loginctl", "disable-linger", name, check=False)
         sysops.sudo("loginctl", "terminate-user", name, check=False)
         emit(f"stopped {name} (uid {person.uid})")
 
         if purge_home:
-            sysops.sudo("userdel", "-r", name, check=False)
-            emit(f"removed /home/{name} — but not what {name} wrote to shared paths, "
-                 f"a git object store, /tmp or /run. Those keep owner {person.uid} "
-                 f"with no passwd entry, which is exactly why {person.uid} must "
-                 "never be reallocated.")
+            if not sysops.await_no_processes(name):
+                emit(f"!! something is still running as {name}; not removing the home")
+            else:
+                # Checked, not assumed. userdel refuses while a process is alive
+                # and this used to swallow that, printing "removed" over a home
+                # that was still there — a false claim in the one place that is
+                # meant to be the record.
+                result = sysops.sudo("userdel", "-r", name, check=False)
+                if result.ok:
+                    emit(f"removed /home/{name} — but not what {name} wrote to shared "
+                         f"paths, a git object store, /tmp or /run. Those keep owner "
+                         f"{person.uid} with no passwd entry, which is exactly why "
+                         f"{person.uid} must never be reallocated.")
+                else:
+                    emit(f"!! userdel failed, the home is still there: "
+                         f"{result.err or result.out}")
         else:
-            emit("account left in place (pass --purge-home to remove it); the timer is off")
+            emit("account left in place (pass --purge-home to remove it); the unit is off")
 
-    outcome = revoke_with_docket(config, person.uid, emit)
     retired = registry.retire(name, when=when)
-    registry.update(name, docket_identity=outcome)
     emit(f"valid_to {retired.valid_to}; uid {retired.uid} kept, forever")
     return retired

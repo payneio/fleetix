@@ -10,7 +10,7 @@ import os
 import pytest
 
 from fleetix import paths
-from fleetix.config import Config, load
+from fleetix.config import Config, load, parse_secret
 
 
 @pytest.fixture
@@ -19,7 +19,6 @@ def dirs(tmp_path, monkeypatch):
     monkeypatch.setenv("FLEETIX_MACHINE_CONFIG", str(tmp_path / "etc/config.toml"))
     (tmp_path / "etc").mkdir()
     paths.user_config_dir().mkdir(parents=True)
-    paths.user_agents_dir().mkdir()
     for key in [k for k in os.environ if k.startswith("FLEETIX_")]:
         if key != "FLEETIX_MACHINE_CONFIG":
             monkeypatch.delenv(key, raising=False)
@@ -34,18 +33,18 @@ def test_defaults_need_no_files(dirs):
 
 
 def test_the_operator_overrides_the_machine(dirs):
-    paths.machine_config_file().write_text('git_owner = "machine"\nshared_dir = "/srv/fleet"\n')
-    paths.user_config_file().write_text('git_owner = "operator"\n')
+    paths.machine_config_file().write_text('restart_sec = 30\nshared_dir = "/srv/fleet"\n')
+    paths.user_config_file().write_text("restart_sec = 60\n")
     config = load()
-    assert config.git_owner == "operator"
+    assert config.restart_sec == 60
     assert str(config.shared_dir) == "/srv/fleet"   # untouched keys still apply
     assert len(config.sources) == 2
 
 
 def test_the_environment_overrides_both(dirs, monkeypatch):
-    paths.user_config_file().write_text('git_owner = "operator"\n')
-    monkeypatch.setenv("FLEETIX_GIT_OWNER", "environment")
-    assert load().git_owner == "environment"
+    paths.user_config_file().write_text("restart_sec = 60\n")
+    monkeypatch.setenv("FLEETIX_RESTART_SEC", "90")
+    assert load().restart_sec == 90
 
 
 def test_uid_range_is_a_pair(dirs):
@@ -57,43 +56,6 @@ def test_uid_range_is_a_pair(dirs):
 def test_paths_are_expanded(dirs):
     paths.user_config_file().write_text('registry_path = "~/somewhere/principals.yaml"\n')
     assert "~" not in str(load().registry_path)
-
-
-def test_the_operators_agent_shadows_the_shipped_one(dirs):
-    (paths.user_agents_dir() / "reference.sh").write_text("#!/bin/sh\n")
-    config = Config()
-    assert config.agent_source("reference").parent == paths.user_agents_dir()
-    assert config.agents_available()["reference"].parent == paths.user_agents_dir()
-
-
-def test_the_shipped_agent_is_found_when_the_operator_has_none(dirs):
-    config = Config()
-    assert config.agent_source("reference") == paths.package_agents_dir() / "reference.sh"
-
-
-def test_the_library_is_not_an_agent(dirs):
-    """docket.sh is sourced by agents; offering it as one would be a trap."""
-    assert "docket" not in Config().agents_available()
-
-
-def test_an_unknown_agent_says_where_it_looked(dirs):
-    with pytest.raises(FileNotFoundError, match="agents"):
-        Config().agent_source("nonexistent")
-
-
-def test_an_agent_may_be_given_as_a_path(dirs, tmp_path):
-    elsewhere = tmp_path / "experiment.sh"
-    elsewhere.write_text("#!/bin/sh\n")
-    assert Config().agent_source(str(elsewhere)) == elsewhere
-
-
-def test_installed_names_keep_the_running_fleet_working(dirs):
-    """Every ~/agent on this box execs /srv/fleet/<name>-agent. Renaming that
-    would break a running principal, so the mapping is fixed."""
-    config = Config()
-    assert config.installed_name("reference") == "reference-agent"
-    assert config.installed_name("coder.sh") == "coder-agent"
-    assert config.installed_name("reference-agent") == "reference-agent"
 
 
 def test_a_secret_comes_from_the_configured_command(dirs):
@@ -113,3 +75,16 @@ def test_a_missing_secret_command_is_reported_clearly(dirs):
     config = Config(secret_command="no-such-secret-tool get {name}")
     with pytest.raises(RuntimeError, match="not found"):
         config.secret("TOKEN")
+
+
+def test_a_credential_names_the_variable_and_the_secret_behind_it():
+    """`WILD_LIFE_WORKER_TOKEN` was hardcoded because these two were conflated:
+    the variable an agent reads is not the secret it is fetched from."""
+    assert parse_secret("DOCKET_TICKET=AGENT_X_TICKET") == ("DOCKET_TICKET", "AGENT_X_TICKET")
+    assert parse_secret("ANTHROPIC_API_KEY") == ("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")
+
+
+def test_a_malformed_credential_is_refused():
+    for bad in ("=SECRET", "NAME="):
+        with pytest.raises(ValueError, match="NAME=SECRET"):
+            parse_secret(bad)

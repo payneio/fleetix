@@ -55,7 +55,6 @@ class Principal:
     valid_from: str | None = None
     valid_to: str | None = None
     agent: str | None = None
-    docket_identity: str | None = None
     credentials: tuple[str, ...] = ()
     notes: str | None = None
 
@@ -133,7 +132,6 @@ class Registry:
                 valid_from=str(row.get("valid_from")) if row.get("valid_from") else None,
                 valid_to=str(row.get("valid_to")) if row.get("valid_to") else None,
                 agent=row.get("agent"),
-                docket_identity=row.get("docket_identity"),
                 credentials=tuple(row.get("credentials") or ()),
                 notes=row.get("notes"),
             )
@@ -203,8 +201,7 @@ class Registry:
         # advertise which rows a program wrote.
         row["valid_from"] = when or date.today()
         row["valid_to"] = None
-        row["agent"] = agent
-        row["docket_identity"] = "unregistered"
+        row["agent"] = agent or "unarmed"
         row["credentials"] = _inline(credentials or [])
         if notes:
             row["notes"] = notes
