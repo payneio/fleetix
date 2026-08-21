@@ -31,7 +31,7 @@ from rich.text import Text
 from fleetix import doctor as doctor_mod
 from fleetix import fleet, paths, provision, sysops
 from fleetix.config import Config, load, parse_secret
-from fleetix.registry import PolicyError, Registry, _inline
+from fleetix.registry import PolicyError, Registry
 
 app = typer.Typer(
     add_completion=False,
@@ -424,77 +424,6 @@ def init(
                   "The repo holds code; the fleet lives on the box.")
     console.print(f"  registry  {registry_path}")
     console.print(f"  settings  {config_file}")
-
-
-@app.command()
-def migrate(
-    apply: bool = typer.Option(False, "--apply", help="do it; without this, only say what it would do"),
-) -> None:
-    """One-off: move principals off the retired polling shape.
-
-    Fleetix used to run each principal on a `fleet-agent.timer` that started a
-    oneshot service, which execed a docket-speaking agent that fleetix itself
-    installed under the shared dir. All three of those are gone. This converts
-    what is on the machine: the timer is removed, the unit becomes a service that
-    comes up at boot, and `~/agent` goes back to being an unarmed stub — because
-    the program it used to exec no longer exists, and a dangling exec is worse
-    than an honest blank.
-
-    Credentials, workspaces and homes are untouched. Delete this command once it
-    has been run.
-    """
-    config = _config()
-    registry = _registry(config)
-    verb = "" if apply else "[dim](would)[/dim] "
-
-    for person in registry.principals(include_retired=False):
-        name = person.name
-        if sysops.uid_of(name) is None:
-            continue
-        console.print(f"[bold]{name}[/bold] (uid {person.uid})")
-        home = Path(f"/home/{name}")
-        timer = home / f".config/systemd/user/{provision.RETIRED_TIMER}"
-        held = sysops.credential_names(name)
-
-        console.print(f"  {verb}disable and remove {provision.RETIRED_TIMER}")
-        console.print(f"  {verb}rewrite {provision.UNIT} as a service "
-                      f"(Restart=always, RestartSec={config.restart_sec})")
-        console.print(f"  {verb}replace ~/agent with the unarmed stub")
-        console.print(f"  [dim]keeping {len(held)} credential(s): {', '.join(held) or 'none'}[/dim]")
-        if not apply:
-            continue
-
-        sysops.as_user(name, "systemctl", "--user", "disable", "--now",
-                       provision.RETIRED_TIMER)
-        sysops.sudo("rm", "-f", str(timer), check=False)
-        sysops.write_privileged(
-            home / f".config/systemd/user/{provision.UNIT}",
-            provision.SERVICE_TEMPLATE.format(
-                name=name, restart_sec=config.restart_sec,
-                no_restart=provision.NO_RESTART_STATUS),
-            f"{name}:{config.group}", "0644",
-        )
-        sysops.write_privileged(home / "agent", provision.STUB.format(name=name),
-                                f"{name}:{config.group}", "0700")
-        sysops.as_user(name, "systemctl", "--user", "daemon-reload")
-        provision.enable_unit(name, _say)
-
-        # The old provisioner wrote the first secret under one hardcoded name,
-        # `WILD_LIFE_WORKER_TOKEN`, and recorded only the secret it came from —
-        # so the registry and the env file named different things and neither
-        # said both. Knowing that convention is what a one-off migration is for.
-        recorded = list(person.credentials)
-        if recorded and recorded[0] not in held and "WILD_LIFE_WORKER_TOKEN" in held:
-            recorded[0] = provision.spec("WILD_LIFE_WORKER_TOKEN", recorded[0])
-            console.print(f"  recorded {recorded[0]}")
-        registry.update(name, agent="unarmed", credentials=_inline(recorded))
-
-    console.print()
-    if apply:
-        console.print("[green]migrated.[/green] Every principal is unarmed: install an "
-                      "agent at ~/agent, then `fleetix restart <name>`.")
-    else:
-        console.print("[dim]nothing was changed — pass --apply[/dim]")
 
 
 def main() -> None:

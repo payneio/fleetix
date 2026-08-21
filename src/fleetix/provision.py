@@ -90,8 +90,6 @@ WantedBy=default.target
 """
 
 UNIT = "fleet-agent.service"
-#: Retired with the timer it armed. Removed from a principal's home on migration.
-RETIRED_TIMER = "fleet-agent.timer"
 
 #: Paths a principal must not be able to read. Checked at provision time and by
 #: `fleetix doctor` — an isolation claim nobody re-tests is an assumption.

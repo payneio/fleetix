@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fleetix import fleet, sysops
 from fleetix.config import Config
-from fleetix.provision import FORBIDDEN, RETIRED_TIMER, UNIT
+from fleetix.provision import FORBIDDEN, UNIT
 from fleetix.registry import Registry
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -214,13 +214,6 @@ def _principal(status: fleet.Status) -> list[Check]:
             f"{status.restarts} restart(s)",
         ))
 
-    stale_timer = Path(f"/home/{name}/.config/systemd/user/{RETIRED_TIMER}")
-    if sysops.stat_privileged(stale_timer) is not None:
-        checks.append(Check(
-            f"{name}: stale timer", WARN,
-            f"{stale_timer} is left over from the polling shape — fleetix schedules "
-            "nothing now; the agent decides its own cadence",
-        ))
     return checks
 
 

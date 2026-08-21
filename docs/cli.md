@@ -101,7 +101,6 @@ something that has already happened here once.
 | own config | `~/.config` is writable by its principal — a runtime that cannot create its own state dies at `mkdir`, days after provisioning |
 | credentials | the registry and the env file name the same things |
 | agent | unarmed, failed, or restarting more than it runs |
-| stale timer | a `fleet-agent.timer` left from the polling shape; fleetix schedules nothing now |
 
 Doctor reports; it never repairs. Repair is a decision.
 
