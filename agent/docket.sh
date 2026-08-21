@@ -33,10 +33,25 @@ dk_task_id() { printf '%s' "$1" | sed -n 's/^wild-life:task:\(.*\)$/\1/p'; }
 # asking a question is offering an intention to answer one, and a question you
 # have not answered is something you owe. It replaces a separate Request table
 # that could say who was asked but not whether they ever agreed to answer.
+#
+# Prints the new entry's id, so the caller can say which work is waiting on it.
 dk_ask() {
-  dk -o /dev/null -w '%{http_code}' -X POST http://d/entries \
+  dk -X POST http://d/entries \
     -d "$(jq -n --arg s "$1" --arg d "$2" --arg t "$3" --arg l "${4:-}" \
-          '{subject:$s, delegate:$d, terms:$t} + (if $l=="" then {} else {subject_label:$l} end)')"
+          '{subject:$s, delegate:$d, terms:$t} + (if $l=="" then {} else {subject_label:$l} end)')" \
+    | jq -r '.id // empty'
+}
+
+#: Say which entry this one is waiting on. `dk_blocked <entry-id> <on-entry-id> [note]`
+#
+# Before this the connection was a sentence in an update note, so a reader could
+# not tell work that is stuck behind a question from work nobody is doing. The
+# register clears it on its own when the question is answered -- `is_blocked` is
+# derived from whether that entry is still open, so there is nothing to remember.
+dk_blocked() {
+  dk -o /dev/null -w '%{http_code}' -X POST "http://d/entries/$1/moves" \
+     -d "$(jq -n --arg b "$2" --arg n "${3:-}" \
+           '{move:"update", blocked_on:$b, note:($n|select(.!=""))}')"
 }
 
 #: Of my open entries, the ones it is my turn to act on.
@@ -47,10 +62,11 @@ dk_ask() {
 # it re-ran an accepted one every minute and posted an update each time, six
 # model calls in six minutes to say the same thing.
 #
-# The rule is the conversation's own: skip anything whose most recent move was my
-# own `update`. When they move, it is mine again.
+# The rule used to be reimplemented here, in one client. It is the register's now
+# -- `whose_turn` folds it over the move log, so a client that has never heard of
+# it still cannot be told it is holding something it is not. All that is left
+# here is comparing that answer to who we are.
 dk_my_turn() {  # <entries-json> <me> <state>
-  printf '%s' "$1" | jq -c --arg me "$2" --arg st "$3" \
-    '[.[] | select(.state==$st and .your_role=="delegate")
-          | select(((.moves|last).by != $me) or ((.moves|last).move != "update"))]'
+  printf '%s' "$1" | jq -c --arg st "$3" \
+    '[.[] | select(.state==$st and .whose_turn=="delegate" and .your_role=="delegate")]'
 }

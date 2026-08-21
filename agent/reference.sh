@@ -107,8 +107,12 @@ while read -r row; do
                who="$(printf '%s' "$row" | jq -r '.requester')"
                note="$(wl "$API/tasks/$tid" | jq -r '.notes // "" ' | head -c 400)"
                lbl="$(printf '%s' "$row" | jq -r '.subject_label // empty')"
-               dk_ask "wild-life:task:$tid" "$who" "${note:-Blocked; needs a decision.}" "$lbl" >/dev/null
-               dk_move "$eid" update "blocked — asked $who" >/dev/null
+               qid="$(dk_ask "wild-life:task:$tid" "$who" "${note:-Blocked; needs a decision.}" "$lbl")"
+               if [ -n "$qid" ]; then
+                 dk_blocked "$eid" "$qid" "blocked — asked $who" >/dev/null
+               else
+                 dk_move "$eid" update "blocked — asked $who, but the question did not open" >/dev/null
+               fi
                echo "$(ts) $NAME $eid blocked; asked $who" ;;
     *)         # Say so *in the register*, not only in a log nobody reads. A run
                # that changes nothing and exits 0 is the S44 failure exactly, and
