@@ -83,7 +83,15 @@ Restart=always
 RestartSec={restart_sec}
 RestartPreventExitStatus={no_restart}
 NoNewPrivileges=true
-PrivateTmp=true
+# No PrivateTmp. It was here, and it was worse than nothing: an unprivileged
+# user manager needs a user namespace to build that mount namespace, this box
+# denies them (Ubuntu 24.04, kernel.apparmor_restrict_unprivileged_userns=1),
+# so systemd reported PrivateTmp=yes while a file written to the "private" /tmp
+# stayed visible in the shared one. It cost something too — Chrome's SUID
+# sandbox aborted under it, reproducibly, so a principal could not drive a
+# browser. A protection that is not real and breaks a real workload is a bad
+# trade twice over. Isolation here comes from the uid and a 0700 home, which
+# `fleetix doctor` re-tests.
 
 [Install]
 WantedBy=default.target

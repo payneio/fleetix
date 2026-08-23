@@ -73,6 +73,25 @@ Max subscription, so `planner` holds an `ANTHROPIC_API_KEY` of its own — bille
 and revocable separately. The registry records credential *names*; `fleetix
 doctor` compares them with what the env file actually holds, because those drift.
 
+**A browser, if it needs one.** A principal has no login session and no seat:
+`DISPLAY` and `WAYLAND_DISPLAY` are unset, so headless works and `headless:
+false` does not without `xvfb-run`. Everything else a browser needs is there —
+Chrome renders a real page over the network as uid 40001 with nobody logged in,
+which is the question worth having actually asked.
+
+Two things to know before it works:
+
+- **The browsers must be reachable.** `~/.cache/ms-playwright` in the operator's
+  `0700` home is not. Either install per principal, point
+  `PLAYWRIGHT_BROWSERS_PATH` at one copy under `/srv/fleet` — a case where
+  sharing is exactly what that directory is for — or use `channel: "chrome"` and
+  drive the system browser, which is world-readable.
+- **The sandbox is a machine-wide question, not a fleetix one.** Ubuntu 24.04
+  sets `kernel.apparmor_restrict_unprivileged_userns=1`, so an unprivileged user
+  namespace is refused for *every* account here, the operator's included.
+  Chromium falls back to its setuid helper and works; if that ever stops, the fix
+  is an AppArmor profile, not something in the home.
+
 **Its own runtime.** Fleetix installs none, and a principal cannot reach the
 operator's: `/home/payne` is `0700` and `/data` is denied, which `doctor`
 re-tests. So `sudo -u <principal> -i` and install it the way its own instructions

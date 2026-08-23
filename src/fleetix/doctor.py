@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fleetix import fleet, sysops
 from fleetix.config import Config
-from fleetix.provision import FORBIDDEN, UNIT
+from fleetix.provision import FORBIDDEN, NO_RESTART_STATUS, UNIT
 from fleetix.registry import Registry
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -181,6 +181,31 @@ def _principal(status: fleet.Status) -> list[Check]:
     else:
         checks.append(Check(f"{name}: credentials", OK,
                             f"{len(held)} credential(s), as recorded"))
+
+    # The unit is fleetix's own file, unlike ~/agent — so unlike ~/agent, it is
+    # fair to check that it still does what fleetix promises. Read from systemd
+    # rather than from the file: what the manager loaded is the truth, and a
+    # comment change is not drift.
+    shape = sysops.systemd_show(name, UNIT, "Restart", "RestartPreventExitStatus",
+                                "PrivateTmp", "WantedBy")
+    wrong = []
+    if shape.get("Restart") != "always":
+        wrong.append(f"Restart={shape.get('Restart')}, wanted always — it will not "
+                     "come back after it stops")
+    if str(NO_RESTART_STATUS) not in (shape.get("RestartPreventExitStatus") or ""):
+        wrong.append(f"nothing prevents a restart on exit {NO_RESTART_STATUS}, so an "
+                     "agent with nothing to run loops instead of stopping")
+    if shape.get("PrivateTmp") not in (None, "", "no"):
+        # Provably not isolating anything on this box, and it aborts Chrome's
+        # SUID sandbox. Both were measured, not assumed.
+        wrong.append("PrivateTmp is on — it isolates nothing under an unprivileged "
+                     "user manager here and breaks a browser sandbox; the unit "
+                     "predates that being known")
+    if shape and "default.target" not in (shape.get("WantedBy") or ""):
+        wrong.append(f"WantedBy={shape.get('WantedBy')}, wanted default.target — it "
+                     "will not come up at boot")
+    if wrong:
+        checks.append(Check(f"{name}: unit shape", WARN, "; ".join(wrong)))
 
     if status.unit_enabled != "enabled" or not status.linger:
         checks.append(Check(
