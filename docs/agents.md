@@ -73,6 +73,20 @@ Max subscription, so `planner` holds an `ANTHROPIC_API_KEY` of its own — bille
 and revocable separately. The registry records credential *names*; `fleetix
 doctor` compares them with what the env file actually holds, because those drift.
 
+**Becoming the principal.** `sudo -u <name> -i` gives you a login shell in its
+home. Nothing else will: the accounts carry `!` in `shadow`, so no password
+authenticates them, and there is no `~/.ssh` — sudo on this box is the only way
+in, which is the property worth keeping.
+
+One thing that shell does not inherit is `XDG_RUNTIME_DIR`, so `systemctl --user`
+meets `Failed to connect to bus: No medium found` and the agent cannot manage its
+own unit. One line fixes it, and it is worth putting in the principal's
+`.bash_profile` if you will be in there often:
+
+```bash
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+```
+
 **A browser, if it needs one.** A principal has no login session and no seat:
 `DISPLAY` and `WAYLAND_DISPLAY` are unset, so headless works and `headless:
 false` does not without `xvfb-run`. Everything else a browser needs is there —
