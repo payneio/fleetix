@@ -174,10 +174,10 @@ than assumed.
 `fleetix ls` is the live answer and this paragraph is not; it was wrong for two
 months after the three were armed. Prefer the command.
 
-40004 is spent: a throwaway `probe`, provisioned and retired the same day to
-exercise the provisioner end to end. Its row stays and its uid will never be
-handed out again, which is the policy behaving as written rather than an
-accident.
+40004 and 40005 are spent: throwaway `probe` and `probe2`, provisioned and
+retired the same day to exercise the provisioner end to end. Their rows stay and
+neither uid will ever be handed out again, which is the policy behaving as
+written rather than an accident — `next_uid` is 40006.
 
 ```bash
 uv sync && uv run fleetix init    # adopt an existing principals.yaml
