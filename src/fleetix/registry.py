@@ -56,6 +56,10 @@ class Principal:
     valid_to: str | None = None
     agent: str | None = None
     credentials: tuple[str, ...] = ()
+    #: One line saying what this principal is for. `notes` is the longer story;
+    #: this is what `ls` has room to print, so the roster answers "what is this?"
+    #: rather than only "is it up?".
+    description: str | None = None
     notes: str | None = None
 
     @property
@@ -133,6 +137,7 @@ class Registry:
                 valid_to=str(row.get("valid_to")) if row.get("valid_to") else None,
                 agent=row.get("agent"),
                 credentials=tuple(row.get("credentials") or ()),
+                description=row.get("description"),
                 notes=row.get("notes"),
             )
             if include_retired or person.active:
@@ -163,6 +168,7 @@ class Registry:
         principal_id: str | None = None,
         agent: str | None = None,
         credentials: list[str] | None = None,
+        description: str | None = None,
         notes: str | None = None,
         uid_min: int = 40000,
         uid_max: int = 40999,
@@ -202,6 +208,8 @@ class Registry:
         row["valid_from"] = when or date.today()
         row["valid_to"] = None
         row["agent"] = agent or "unarmed"
+        if description:
+            row["description"] = description
         row["credentials"] = _inline(credentials or [])
         if notes:
             row["notes"] = notes

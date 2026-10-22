@@ -33,6 +33,10 @@ class Config:
     #: another uid. Fleetix creates it and guarantees its modes; what goes in it
     #: is not fleetix's business. See docs/contract.md.
     shared_dir: Path = Path("/srv/fleet")
+    #: Where each principal's unit records why it last stopped — the one fact
+    #: about a principal the kernel does not publish, written where the operator
+    #: can read it without `sudo`. See `provision.EXIT_RECORD`.
+    state_dir: Path = Path("/var/lib/fleetix/state")
     group: str = "fleet"
     gid: int = 40000
     uid_min: int = 40000

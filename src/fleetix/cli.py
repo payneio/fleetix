@@ -7,9 +7,11 @@ join, plus the two commands that change anything — `provision` and `retire`.
 What an agent is *doing* is not here, and cannot be: fleetix does not know what
 work is. Ask whatever the agent talks to.
 
-Read-only commands never need `sudo` for the journal (payne is in `adm`) but do
-need it to look inside a 0700 home. That is the design showing through: the
-operator cannot read a principal's home by accident, only by asking.
+Read-only commands never need `sudo` for the journal (payne is in `adm`) or to
+know whether an agent is running (the kernel says), but do need it to look inside
+a 0700 home. That is the design showing through: the operator cannot read a
+principal's home by accident, only by asking. Where `sudo` is unavailable, what
+it would have read is shown as `?`, never as a guess.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
 
 import typer
@@ -39,6 +41,7 @@ app = typer.Typer(
     help="Fleets, with Unix. Provision, retire and watch agents that are Unix principals.",
 )
 console = Console()
+err_console = Console(stderr=True)
 
 HEALTH_STYLE = {
     "ok": "green",
@@ -47,7 +50,11 @@ HEALTH_STYLE = {
     "failed": "red",
     "missing": "red",
     "retired": "dim",
+    "unknown": "magenta",
 }
+
+#: For something that could not be read, as opposed to something that is empty.
+UNREAD = "?"
 
 
 def _config() -> Config:
@@ -82,16 +89,30 @@ def _table(statuses: list[fleet.Status]) -> Table:
     table = Table(box=None, pad_edge=False, header_style="bold")
     for column in ("NAME", "UID", "AGENT", "STATE", "UPTIME", "RESTARTS"):
         table.add_column(column, no_wrap=True)
+    # Last, and the only column allowed to be cut: a long description should cost
+    # the roster nothing structurally. One row per principal is the point of `ls`.
+    table.add_column("DESCRIPTION", no_wrap=True, overflow="ellipsis", max_width=48)
     for status in statuses:
+        ok = status.health == "ok"
         table.add_row(
             status.name,
             str(status.uid),
-            status.agent_program or "—",
+            status.agent_program or ("—" if status.inspected else UNREAD),
             Text(status.health, style=HEALTH_STYLE.get(status.health, "")),
-            fleet.uptime(status.since) if status.health == "ok" else "—",
-            str(status.restarts) if status.health == "ok" else "—",
+            fleet.uptime(status.since) if ok else "—",
+            (UNREAD if status.restarts is None else str(status.restarts)) if ok else "—",
+            Text(status.principal.description or "—", style="dim"),
         )
     return table
+
+
+def _without_sudo_notice() -> None:
+    """Say once that some of the picture is missing, and why — on stderr, so
+    `--json` stays parseable."""
+    reason = sysops.sudo_unavailable()
+    if reason:
+        err_console.print(f"[dim]no sudo ({reason}): {UNREAD} could not be read; "
+                          "running or not is from the kernel[/dim]")
 
 
 def _as_dict(status: fleet.Status) -> dict:
@@ -107,6 +128,7 @@ def _as_dict(status: fleet.Status) -> dict:
         "principal_id": person.principal_id,
         "valid_from": person.valid_from,
         "valid_to": person.valid_to,
+        "description": person.description,
         "credentials": list(person.credentials),
         "state": status.health,
         "agent": status.agent_program,
@@ -116,6 +138,9 @@ def _as_dict(status: fleet.Status) -> dict:
         "since": status.since.isoformat() if status.since else None,
         "restarts": status.restarts,
         "linger": status.linger,
+        "running": status.running,
+        "last_exit": status.last_exit,
+        "inspected": status.inspected,
     }
 
 
@@ -129,6 +154,7 @@ def list_principals(
     """The fleet, one row per principal."""
     config = _config()
     registry = _registry(config)
+    _without_sudo_notice()
 
     if as_json:
         rows = [_as_dict(s) for s in fleet.gather(config, registry, include_retired=all_)]
@@ -160,10 +186,13 @@ def show(name: str) -> None:
     config = _config()
     registry = _registry(config)
     person = _principal_or_exit(registry, name)
+    _without_sudo_notice()
     status = fleet.status_of(person, config)
 
     console.print(f"[bold]{person.name}[/bold]  uid {person.uid}  "
                   f"[{HEALTH_STYLE.get(status.health, '')}]{status.health}[/]")
+    if person.description:
+        console.print(f"  for           {str(person.description).strip()}")
     console.print(f"  principal_id  {person.principal_id or '—'}")
     console.print(f"  valid         {person.valid_from or '?'} → {person.valid_to or 'open'}")
     console.print(f"  credentials   {', '.join(person.credentials) or '—'}"
@@ -176,13 +205,22 @@ def show(name: str) -> None:
         console.print("  [cyan]unarmed[/cyan] — nothing installed yet. Replace "
                       f"/home/{person.name}/agent (docs/agents.md).")
     else:
-        console.print(f"  program       {status.agent_program or '(unreadable)'}")
+        console.print(f"  program       {status.agent_program or '(unreadable)'}"
+                      f"{'' if status.running else '   [dim](not running; from ~/agent)[/dim]'}")
 
     console.print("\n[bold]its user manager[/bold]")
     console.print(f"  unit          {status.unit_state or '—'} ({status.unit_enabled or '—'})"
                   f", linger {'on' if status.linger else 'off'}")
+    restarts = UNREAD if status.restarts is None else status.restarts
     console.print(f"  up            {fleet.uptime(status.since)}"
-                  f", {status.restarts} restart(s), last result {status.last_result or '—'}")
+                  f", {restarts} restart(s), last result {status.last_result or '—'}")
+    if status.last_exit:
+        record = status.last_exit
+        at = float(record.get("at") or 0) or None
+        stopped = fleet.ago(datetime.fromtimestamp(at, tz=timezone.utc)) if at else "?"
+        console.print(f"  last stop     {record.get('result') or '?'} "
+                      f"({record.get('code') or '?'} {record.get('status') or '?'}), {stopped}"
+                      "   [dim]as its unit recorded it[/dim]")
 
     console.print("\n[bold]journal[/bold]   [dim]journalctl _UID="
                   f"{person.uid} — written by journald, not by the agent[/dim]")
@@ -242,7 +280,11 @@ def provision_(
     principal_id: str = typer.Option(None, "--principal-id", help="the identity this uid binds"),
     restart_sec: int = typer.Option(None, "--restart-sec",
                                     help="seconds before ~/agent is started again after it exits"),
-    notes: str = typer.Option(None, "--notes", help="recorded in the registry"),
+    description: str = typer.Option(
+        None, "--description", "-d",
+        help="one line: what this principal is for. Shown by `ls`.",
+    ),
+    notes: str = typer.Option(None, "--notes", help="the longer story, shown by `show`"),
     plan: bool = typer.Option(False, "--plan", help="print the steps and change nothing"),
     force: bool = typer.Option(False, "--force", help="proceed despite warnings"),
 ) -> None:
@@ -261,7 +303,8 @@ def provision_(
 
     worker = provision.Provisioner(
         config=config, registry=registry, name=name, secrets=secrets,
-        principal_id=principal_id, restart_sec=restart_sec, notes=notes, emit=_say,
+        principal_id=principal_id, restart_sec=restart_sec,
+        description=description, notes=notes, emit=_say,
     )
 
     if plan:
@@ -346,7 +389,26 @@ def _unit(name: str, verb: str, now: bool = False) -> None:
     if not result.ok:
         console.print(f"[red]{result.err or result.out}[/red]")
         raise typer.Exit(1)
-    console.print(f"{person.name}: {verb}d — see [bold]fleetix logs {person.name}[/bold]")
+    done = verb + ("ed" if verb.endswith("t") else "d")
+    console.print(f"{person.name}: {done} — see [bold]fleetix logs {person.name}[/bold]")
+
+
+@app.command("rewrite-unit")
+def rewrite_unit(
+    names: list[str] = typer.Argument(None, help="principals; every active one if none"),
+) -> None:
+    """Replace a principal's unit with the one fleetix writes today.
+
+    The unit is fleetix's file, unlike `~/agent`. `doctor` says when one has
+    drifted from what fleetix promises; this is the repair, and the agent keeps
+    running through it.
+    """
+    config = _config()
+    registry = _registry(config)
+    people = ([_principal_or_exit(registry, n) for n in names] if names
+              else registry.principals(include_retired=False))
+    for person in people:
+        provision.rewrite_unit(config, person.name, _say)
 
 
 @app.command()

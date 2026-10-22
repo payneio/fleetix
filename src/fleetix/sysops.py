@@ -5,13 +5,17 @@ fleetix needs root for is legible in one file. Reads are unprivileged wherever t
 kernel allows it: `journalctl _UID=` needs only the `adm` group, and `getent` needs
 nothing.
 
-Inspecting another principal does need `sudo`, and that is not a wart — a `0700`
-home the operator cannot read without asking is the property the whole design is
-built on.
+Looking *inside* another principal does need `sudo`, and that is not a wart — a
+`0700` home the operator cannot read without asking is the property the whole
+design is built on. Whether it is running does not: the kernel publishes every
+cgroup and process to every uid, so liveness is read from there, and `sudo` only
+adds detail. A shell that cannot use `sudo` at all — an agent's sandbox, with
+`no_new_privs` set — then sees less, rather than something false.
 """
 
 from __future__ import annotations
 
+import functools
 import os
 import pwd
 import shutil
@@ -45,6 +49,32 @@ def run(*args: str, input_: str | None = None, check: bool = False) -> Result:
     if check and not result.ok:
         raise Denied(f"{' '.join(args)} failed ({result.code}): {result.err or result.out}")
     return result
+
+
+@functools.cache
+def sudo_unavailable() -> str | None:
+    """Why `sudo` cannot be used from this process, or None when it can.
+
+    Asked once, so a fleet of N principals is not N silent failures. That was the
+    bug: every inspection failed, each failure read as "nothing there", and
+    `fleetix ls` reported live agents as stopped to anyone without `sudo`.
+    """
+    if _no_new_privs():
+        return "no_new_privs is set"
+    if not shutil.which("sudo"):
+        return "not installed"
+    if not run("sudo", "-n", "true").ok:
+        return "it wants a password; run `sudo -v` first"
+    return None
+
+
+def _no_new_privs() -> bool:
+    try:
+        status = Path("/proc/self/status").read_text()
+    except OSError:
+        return False
+    return any(line.split()[1:] == ["1"] for line in status.splitlines()
+               if line.startswith("NoNewPrivs:"))
 
 
 def sudo(*args: str, input_: str | None = None, check: bool = True) -> Result:
@@ -178,6 +208,88 @@ def systemd_show(name: str, unit: str, *properties: str) -> dict[str, str]:
         key, _, value = line.partition("=")
         values[key] = value
     return values
+
+
+# ---------------------------------------------------------------- the kernel's view
+#
+# None of this needs privilege. cgroupfs and /proc are readable by every uid
+# (unless /proc is mounted hidepid, in which case the argv reads come back None
+# and the cgroup still answers whether anything runs).
+
+
+def unit_cgroup(uid: int, unit: str) -> Path:
+    """Where a user unit's processes live. A unit with no `Slice=` is in app.slice."""
+    return Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+                f"/app.slice/{unit}")
+
+
+def unit_pids(uid: int, unit: str) -> list[int] | None:
+    """Every process in a principal's unit; empty when it is not running.
+
+    None means the question could not be asked — no cgroup v2 here — which is
+    different from an empty answer. systemd removes a unit's cgroup when the unit
+    stops and the user manager's when the manager does, so an absent directory
+    under a working hierarchy really is "nothing runs".
+    """
+    if not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+        return None
+    try:
+        text = (unit_cgroup(uid, unit) / "cgroup.procs").read_text()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    return [int(pid) for pid in text.split()]
+
+
+def _stat_fields(pid: int) -> list[str] | None:
+    """/proc/<pid>/stat from field 3 on. The name in field 2 may hold spaces."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return text[text.rindex(")") + 2:].split()
+
+
+def main_pid(pids: list[int]) -> int | None:
+    """The process the unit started: the one whose parent is outside the unit."""
+    members = set(pids)
+    for pid in sorted(pids):
+        fields = _stat_fields(pid)
+        if fields is not None and int(fields[1]) not in members:
+            return pid
+    return None
+
+
+def process_started(pid: int) -> float | None:
+    """When a process started, as epoch seconds."""
+    fields = _stat_fields(pid)
+    if fields is None:
+        return None
+    try:
+        boot = next(int(line.split()[1]) for line in
+                    Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+    except (OSError, StopIteration):
+        return None
+    return boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+
+
+def process_argv(pid: int) -> list[str] | None:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return [part.decode(errors="replace") for part in raw.split(b"\0") if part] or None
+
+
+def read_exit_record(path: Path) -> dict[str, str] | None:
+    """The `key=value` file a unit's ExecStopPost leaves. World-readable by design."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    return dict(line.partition("=")[::2] for line in text.splitlines() if "=" in line)
 
 
 def await_user_manager(name: str, timeout: float = 15.0) -> bool:

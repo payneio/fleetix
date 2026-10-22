@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fleetix import fleet, sysops
 from fleetix.config import Config
-from fleetix.provision import FORBIDDEN, NO_RESTART_STATUS, UNIT
+from fleetix.provision import EXIT_RECORD, FORBIDDEN, NO_RESTART_STATUS, UNIT
 from fleetix.registry import Registry
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -187,7 +187,7 @@ def _principal(status: fleet.Status) -> list[Check]:
     # rather than from the file: what the manager loaded is the truth, and a
     # comment change is not drift.
     shape = sysops.systemd_show(name, UNIT, "Restart", "RestartPreventExitStatus",
-                                "PrivateTmp", "WantedBy")
+                                "PrivateTmp", "WantedBy", "ExecStopPost")
     wrong = []
     if shape.get("Restart") != "always":
         wrong.append(f"Restart={shape.get('Restart')}, wanted always — it will not "
@@ -201,11 +201,15 @@ def _principal(status: fleet.Status) -> list[Check]:
         wrong.append("PrivateTmp is on — it isolates nothing under an unprivileged "
                      "user manager here and breaks a browser sandbox; the unit "
                      "predates that being known")
+    if shape and EXIT_RECORD not in (shape.get("ExecStopPost") or ""):
+        wrong.append("it leaves no record of why it stopped, so without sudo "
+                     "`fleetix ls` cannot tell failed from stopped")
     if shape and "default.target" not in (shape.get("WantedBy") or ""):
         wrong.append(f"WantedBy={shape.get('WantedBy')}, wanted default.target — it "
                      "will not come up at boot")
     if wrong:
-        checks.append(Check(f"{name}: unit shape", WARN, "; ".join(wrong)))
+        checks.append(Check(f"{name}: unit shape", WARN,
+                            "; ".join(wrong) + f" — `fleetix rewrite-unit {name}`"))
 
     if status.unit_enabled != "enabled" or not status.linger:
         checks.append(Check(
@@ -227,7 +231,7 @@ def _principal(status: fleet.Status) -> list[Check]:
             f"unit is {status.unit_state}, result {status.last_result} — "
             f"`fleetix logs {name}` says why",
         ))
-    elif status.restarts >= RESTART_ALARM:
+    elif (status.restarts or 0) >= RESTART_ALARM:
         checks.append(Check(
             f"{name}: agent", WARN,
             f"{status.restarts} restarts — running, but not for long at a time",
@@ -244,6 +248,16 @@ def _principal(status: fleet.Status) -> list[Check]:
 
 def run(config: Config, registry: Registry) -> list[Check]:
     checks: list[Check] = [_duplicate_runners(config)]
+    reason = sysops.sudo_unavailable()
+    if reason:
+        # Every per-principal check reads inside a 0700 home or a principal's own
+        # bus. Run without sudo they would all fail, and a check that fails for
+        # want of looking says something false about the principal.
+        return checks + _registry_vs_machine(config, registry) + [Check(
+            "sudo", FAIL,
+            f"unavailable, {reason} — doctor needs it to check anything about a "
+            "principal, so none was checked",
+        )]
     checks += _shared_dir(config)
     checks += _registry_vs_machine(config, registry)
     for status in fleet.gather(config, registry, include_retired=False):

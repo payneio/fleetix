@@ -88,3 +88,17 @@ def test_a_malformed_credential_is_refused():
     for bad in ("=SECRET", "NAME="):
         with pytest.raises(ValueError, match="NAME=SECRET"):
             parse_secret(bad)
+
+
+def test_the_unit_records_why_it_stopped_where_the_operator_can_read_it():
+    from pathlib import Path
+
+    from fleetix.config import Config
+    from fleetix.provision import EXIT_RECORD, UNARMED_MARKER, render_unit
+
+    unit = render_unit(Config(state_dir=Path("/var/lib/fleetix/state")), "planner", 10)
+    assert f"/var/lib/fleetix/state/planner/{EXIT_RECORD}" in unit
+    assert UNARMED_MARKER in unit
+    # systemd would expand these itself, before the shell ever saw them.
+    assert "$$SERVICE_RESULT" in unit and "%%s" in unit
+    assert "ExecStopPost=-" in unit   # a failed record must not fail the unit

@@ -127,3 +127,20 @@ def test_a_written_row_matches_the_hand_written_ones(blank):
     assert "valid_to: null" in text                  # a decision, not a blank
     assert "credentials: [AGENT_RESEARCHER_TOKEN]" in text   # inline, like the rest
     assert "  - name: researcher" in text            # the file's own indentation
+
+
+def test_description_round_trips_and_is_optional(blank):
+    """`ls` answers "what is this?" only if the registry carries a description.
+
+    Without one the roster says three principals are alive and nothing about why
+    they exist — which is how a fleet ends up with two agents nobody can account
+    for. `notes` is the longer story; this is the line that fits in a column.
+    """
+    blank.allocate("watcher", description="Watches CI and raises what broke")
+    reloaded = Registry.load(blank.path)
+    assert reloaded.get("watcher").description == "Watches CI and raises what broke"
+
+    blank.allocate("quiet")
+    assert Registry.load(blank.path).get("quiet").description is None
+    # An absent description writes no key, so a hand-maintained file stays clean.
+    assert "description:" not in blank.path.read_text().split("quiet")[1]

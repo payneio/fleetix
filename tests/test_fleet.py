@@ -74,3 +74,49 @@ def test_uptime_is_a_duration_not_a_point_in_the_past():
     from fleetix.fleet import uptime
 
     assert uptime(datetime.now(tz=timezone.utc) - timedelta(days=3)) == "3d"
+
+
+# ------------------------------------------------------------ without sudo
+
+
+def test_a_running_agent_is_ok_when_its_manager_could_not_be_asked():
+    """The bug this guards: every sudo read failed in a shell with no_new_privs,
+    each failure read as "nothing there", and live agents were listed as stopped.
+    The kernel says it is running, and that needs no privilege."""
+    assert _status(account="planner", running=True).health == "ok"
+
+
+def test_a_failed_last_exit_is_failed_when_nothing_runs():
+    record = {"result": "exit-code", "code": "exited", "status": "1"}
+    assert _status(account="planner", running=False, last_exit=record).health == "failed"
+
+
+def test_a_clean_stop_is_stopped():
+    record = {"result": "success", "code": "killed", "status": "TERM"}
+    assert _status(account="planner", running=False, last_exit=record).health == "stopped"
+    assert _status(account="planner", running=False).health == "stopped"
+
+
+def test_a_record_does_not_outvote_the_kernel():
+    """The principal writes the record and could lie in it. Liveness is the
+    kernel's to say."""
+    record = {"result": "exit-code", "code": "exited", "status": "1"}
+    assert _status(account="planner", running=True, last_exit=record).health == "ok"
+
+
+def test_with_nothing_to_ask_it_says_so():
+    assert _status(account="planner", running=None).health == "unknown"
+
+
+def test_the_managers_own_answer_still_wins_when_there_is_one():
+    assert _status(account="planner", running=True, unit_state="failed").health == "failed"
+
+
+def test_a_running_agent_is_named_the_way_its_file_would_name_it():
+    from fleetix.fleet import program_of
+
+    home = "/home/planner/agent"
+    assert program_of(["bash", home], home) == "custom"
+    assert program_of(["/usr/bin/bash", "-e", home], home) == "custom"
+    assert program_of(["/opt/runner/bin/runner", "--wait"], home) == "runner"
+    assert program_of(["python3", "/opt/x/agent.py"], home) == "agent.py"

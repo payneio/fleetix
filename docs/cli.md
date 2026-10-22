@@ -33,11 +33,26 @@ idempotent and never overwrites a registry.
 | `fleetix logs <name> [-f] [-n N]` | `journalctl _UID=<uid>` — provenance the agent did not write |
 | `fleetix doctor` | see below |
 
-The journal needs only the `adm` group. Anything that looks *inside* a home needs
-`sudo`, because the home is `0700` and the operator not being able to read it by
-accident is the property the design is built on.
+The journal needs only the `adm` group. Whether an agent is running needs
+nothing: `ls` reads it from the kernel — the unit's cgroup, and `/proc` for what
+it runs and since when — which every uid can see. Anything that looks *inside* a
+home, or asks a principal's own user manager, needs `sudo`, because the home is
+`0700` and the operator not being able to read it by accident is the property the
+design is built on.
 
-`ls` reads what each `~/agent` actually execs, and reports **`unarmed`** when it
+**Without `sudo`, `ls` shows less, never something false.** A shell with
+`no_new_privs` set — an agent's sandbox, typically — cannot use `sudo` at all.
+`ls` used to treat every failed inspection as "nothing there" and listed live
+agents as `stopped`. Now it says once, on stderr, that `sudo` is unavailable and
+why; liveness still comes from the kernel; restarts and anything else it could
+not read show as `?` (`null` in `--json`, with `"inspected": false`). Why a
+stopped agent stopped comes from the record its unit writes on every stop (see
+`state_dir` below), so `failed`, `stopped` and `unarmed` stay distinguishable.
+`doctor` refuses outright without `sudo` rather than report checks it could not
+make.
+
+When it is running, `ls` names what the process actually is. When it is not, it
+reads what each `~/agent` execs, and reports **`unarmed`** when it
 finds fleetix's own stub still there. The registry cannot answer this: it records
 what was intended at provision time, and that file is the principal's, written by
 whoever installed an agent. Showing the registry would be showing a wish.
@@ -55,6 +70,7 @@ absence of an agent as a broken one is not useful.
 | `fleetix restart <name>` | start `~/agent` again — after installing one, or to pick up an edit |
 | `fleetix pause` / `resume <name>` | off and on, across reboots; account and credential untouched |
 | `fleetix edit <name>` | `$EDITOR` on its `~/agent`, as that principal |
+| `fleetix rewrite-unit [<name>...]` | today's unit over an old one (all active principals if none named), keeping its `RestartSec`; reloads without restarting the agent |
 
 `--secret` is `NAME=SECRET`: the variable the agent reads, and the secret it is
 fetched from. Give one name when they are the same. Both are recorded, so the
@@ -100,6 +116,7 @@ something that has already happened here once.
 | modes | home `0700`, credential `0600`, `~/agent` `0700`, all owned by the principal |
 | own config | `~/.config` is writable by its principal — a runtime that cannot create its own state dies at `mkdir`, days after provisioning |
 | credentials | the registry and the env file name the same things |
+| unit shape | the unit still does what fleetix promises: restarts, stops on 78, comes up at boot, records why it stopped. `fleetix rewrite-unit` repairs it |
 | agent | unarmed, failed, or restarting more than it runs |
 
 Doctor reports; it never repairs. Repair is a decision.
@@ -112,11 +129,19 @@ Doctor reports; it never repairs. Repair is a decision.
 ```toml
 registry_path  = "/var/lib/fleetix/principals.yaml"
 shared_dir     = "/srv/fleet"
+state_dir      = "/var/lib/fleetix/state"
 group          = "fleet"
 uid_range      = [40000, 40999]
 restart_sec    = 10
 secret_command = "wildpc secret get {name}"
 ```
+
+`state_dir/<name>/last-exit` is written by the principal's unit (`ExecStopPost`)
+each time it stops: systemd's result, the exit code and status, whether the stub
+was still in place, and when. It is world-readable because the operator reading
+it without `sudo` is the point, and nothing in it is secret. The principal can
+edit its unit, so the record is its account of a stop, not evidence — liveness is
+always read from the kernel, and the record only explains a stop.
 
 There is deliberately no url, no port and no runtime in that list. Fleetix does
 not know what an agent talks to or what it is written in, and a setting is a way

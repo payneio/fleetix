@@ -13,6 +13,7 @@ registry and `passwd` and bumps `next_uid` in the same write — so the policy i
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -83,6 +84,17 @@ Restart=always
 RestartSec={restart_sec}
 RestartPreventExitStatus={no_restart}
 NoNewPrivileges=true
+# Why it stopped, where the operator can read it without sudo. The kernel says
+# whether anything runs; only systemd knows whether the last exit was a failure
+# or the stub saying nothing is installed, and asking systemd means asking this
+# principal's own bus. So the unit says, once per stop, in a file of its own.
+# The principal can edit this line, so it is an account, not evidence: liveness
+# is always read from the kernel, and this only explains a stop.
+ExecStopPost=-/bin/sh -c 'umask 022; f={state_dir}/{name}/{record}; \\
+  grep -qF "{marker}" %h/agent && u=1 || u=0; \\
+  printf "result=%%s\\ncode=%%s\\nstatus=%%s\\nunarmed=%%s\\nat=%%s\\n" \\
+    "$$SERVICE_RESULT" "$$EXIT_CODE" "$$EXIT_STATUS" "$$u" "$$(date +%%s)" \\
+    > "$$f.new" && mv "$$f.new" "$$f"'
 # No PrivateTmp. It was here, and it was worse than nothing: an unprivileged
 # user manager needs a user namespace to build that mount namespace, this box
 # denies them (Ubuntu 24.04, kernel.apparmor_restrict_unprivileged_userns=1),
@@ -98,6 +110,9 @@ WantedBy=default.target
 """
 
 UNIT = "fleet-agent.service"
+
+#: The file under `state_dir/<name>/` that the unit's ExecStopPost writes.
+EXIT_RECORD = "last-exit"
 
 #: Paths a principal must not be able to read. Checked at provision time and by
 #: `fleetix doctor` — an isolation claim nobody re-tests is an assumption.
@@ -133,6 +148,25 @@ def ensure_shared_dir(config: Config, emit: Emit = _noop) -> None:
                 str(config.shared_dir))
 
 
+def ensure_state_dir(config: Config, name: str) -> None:
+    """`state_dir/<name>`, which only that principal writes and anyone reads.
+
+    What goes in it is an exit status and a timestamp — nothing worth hiding, and
+    the operator reading it without `sudo` is the point.
+    """
+    sysops.sudo("install", "-d", "-o", "root", "-g", "root", "-m", "0755",
+                str(config.state_dir))
+    sysops.sudo("install", "-d", "-o", name, "-g", config.group, "-m", "0755",
+                str(config.state_dir / name))
+
+
+def render_unit(config: Config, name: str, restart_sec: int) -> str:
+    return SERVICE_TEMPLATE.format(
+        name=name, restart_sec=restart_sec, no_restart=NO_RESTART_STATUS,
+        state_dir=config.state_dir, record=EXIT_RECORD, marker=UNARMED_MARKER,
+    )
+
+
 @dataclass
 class Provisioner:
     config: Config
@@ -142,6 +176,7 @@ class Provisioner:
     secrets: list[tuple[str, str]] = field(default_factory=list)
     principal_id: str | None = None
     restart_sec: int | None = None
+    description: str | None = None
     notes: str | None = None
     emit: Emit = _noop
 
@@ -204,6 +239,7 @@ class Provisioner:
             principal_id=self.principal_id,
             agent="unarmed",
             credentials=[spec(var, name) for var, name in self.secrets],
+            description=self.description,
             notes=self.notes,
             uid_min=cfg.uid_min,
             uid_max=cfg.uid_max,
@@ -217,7 +253,8 @@ class Provisioner:
         sysops.sudo("loginctl", "enable-linger", name)  # its own `systemctl --user`
         self.emit(f"principal {name} (uid {uid}), home 0700, lingering")
 
-        write_home(name, cfg.group, home, values, self._restart_sec, self.emit)
+        ensure_state_dir(cfg, name)
+        write_home(cfg, name, home, values, self._restart_sec, self.emit)
 
         if not sysops.await_user_manager(name):
             self.emit(f"!! {name}'s user manager did not come up — nothing is armed. "
@@ -237,14 +274,15 @@ class Provisioner:
 
 
 def write_home(
+    config: Config,
     name: str,
-    group: str,
     home: Path,
     secrets: dict[str, str],
     restart_sec: int,
     emit: Emit = _noop,
 ) -> None:
     """The four things fleetix puts in a home: config dir, credentials, stub, unit."""
+    group = config.group
     # `install -d` makes missing parents as root; without this the principal
     # cannot create anything of its own under ~/.config, and its runtime dies at
     # mkdir the first time it is given work and not one moment earlier.
@@ -262,15 +300,42 @@ def write_home(
     sysops.write_privileged(home / "agent", STUB.format(name=name), f"{name}:{group}", "0700")
     emit(f"agent -> {home}/agent — unarmed. Replace it to install an agent.")
 
-    sysops.sudo("install", "-d", "-o", name, "-g", group, "-m", "0700",
+    write_unit(config, name, home, restart_sec)
+    emit(f"its own systemd user manager (Restart=always, RestartSec={restart_sec})")
+
+
+def write_unit(config: Config, name: str, home: Path, restart_sec: int) -> None:
+    sysops.sudo("install", "-d", "-o", name, "-g", config.group, "-m", "0700",
                 str(home / ".config/systemd/user"))
     sysops.write_privileged(
         home / f".config/systemd/user/{UNIT}",
-        SERVICE_TEMPLATE.format(name=name, restart_sec=restart_sec,
-                                no_restart=NO_RESTART_STATUS),
-        f"{name}:{group}", "0644",
+        render_unit(config, name, restart_sec),
+        f"{name}:{config.group}", "0644",
     )
-    emit(f"its own systemd user manager (Restart=always, RestartSec={restart_sec})")
+
+
+_RESTART_SEC = re.compile(r"^RestartSec=(\d+)\s*$", re.MULTILINE)
+
+
+def rewrite_unit(config: Config, name: str, emit: Emit = _noop) -> None:
+    """Write today's unit over a principal's, keeping the RestartSec it was given.
+
+    The unit is fleetix's file, unlike `~/agent`, so replacing it is fleetix's to
+    do. A daemon-reload is enough: systemd takes the new ExecStopPost for the next
+    stop without the agent being restarted to get it.
+    """
+    home = Path(f"/home/{name}")
+    current = sysops.read_privileged(home / f".config/systemd/user/{UNIT}") or ""
+    match = _RESTART_SEC.search(current)
+    restart_sec = int(match.group(1)) if match else config.restart_sec
+    ensure_state_dir(config, name)
+    write_unit(config, name, home, restart_sec)
+    reload = sysops.as_user(name, "systemctl", "--user", "daemon-reload")
+    if reload.ok:
+        emit(f"{name}: unit rewritten (RestartSec={restart_sec}) and reloaded; "
+             "the agent was not restarted")
+    else:
+        emit(f"!! {name}: unit written but daemon-reload failed: {reload.err}")
 
 
 def enable_unit(name: str, emit: Emit = _noop) -> None:
