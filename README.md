@@ -165,9 +165,14 @@ Anything else in there was put there by whoever armed it.
 ## Status
 
 Three principals with their own uids — `researcher` (40001), `planner` (40002),
-`coder` (40003) — all currently **unarmed**: accounts, homes, credentials and
-units, waiting for someone to install an agent at `~/agent`. Docket's harness is
-the intended one.
+`coder` (40003) — all **armed** with docket's harness, each running a different
+assistant: `amplifier-agent`, `claude-code` and `claude-coder` respectively. Each
+`~/agent` is the standard loop `install.sh --arm` writes, and `fleetix ls` reports
+them as `custom`, because what a principal runs is read from its own file rather
+than assumed.
+
+`fleetix ls` is the live answer and this paragraph is not; it was wrong for two
+months after the three were armed. Prefer the command.
 
 40004 is spent: a throwaway `probe`, provisioned and retired the same day to
 exercise the provisioner end to end. Its row stays and its uid will never be
