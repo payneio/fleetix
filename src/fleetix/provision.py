@@ -117,6 +117,11 @@ def home_of(name: str) -> Path:
     return Path(f"/home/{name}")
 
 
+#: Never granted to the operator group, whatever else a home contains. These hold
+#: credentials that are fleetix's and the agent's own.
+OPERATOR_SKIPS = (".config/fleet", ".docket")
+
+
 def own_group(name: str) -> str:
     """A principal's own group. Files written into its home inherit this through
     the set-gid bit, so an operator's writes land usable by the principal."""
@@ -405,10 +410,25 @@ def rewrite_home(config: Config, name: str, emit: Emit = _noop) -> None:
     sysops.add_to_group(name, own)
     sysops.sudo("chgrp", own, str(home))
     sysops.sudo("chmod", "2770", str(home))
-    sysops.grant_acl(home, config.ops_group)
-    if (home / ".config").is_dir():
-        sysops.grant_acl(home / ".config", config.ops_group)
-    emit(f"{name}: home 2770 {name}:{own}, {config.ops_group} by ACL")
+    # Every directory, not just the top: a home made before operators existed has
+    # subdirectories the agent created under its own umask, and the home's default
+    # ACL only reaches ones made after it. The credential directories are skipped
+    # — their 0700 modes would nullify the entry anyway, but relying on a mask to
+    # withhold access is not the same as not granting it.
+    skipped = {home / "/".join(part.split("/")) for part in OPERATOR_SKIPS}
+    granted = 0
+    for directory in [home, *(d for d in home.rglob("*") if d.is_dir())]:
+        if any(directory == s or s in directory.parents for s in skipped):
+            continue
+        sysops.grant_acl(directory, config.ops_group)
+        granted += 1
+    emit(f"{name}: home 2770 {name}:{own}, {config.ops_group} by ACL "
+         f"on {granted} director{'y' if granted == 1 else 'ies'}")
+    uid = sysops.uid_of(name)
+    if uid is not None:
+        emit(f"   it must carry {own} before it can use what an operator writes. "
+             f"A user unit inherits groups from its manager, so: "
+             f"sudo systemctl restart user@{uid}.service")
 
 
 def rewrite_unit(config: Config, name: str, emit: Emit = _noop) -> None:

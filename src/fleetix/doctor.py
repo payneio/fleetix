@@ -243,6 +243,48 @@ def _principal(status: fleet.Status, config: Config) -> list[Check]:
         else Check(f"{name}: modes", OK, "home 2770, credential 0600, agent 0700, all its own")
     )
 
+    # A principal has to carry its own group, or nothing an operator writes into
+    # its home is usable: those files are owned by the operator and reachable only
+    # through that group. Membership is set when a process starts and a user unit
+    # inherits from its *manager*, so a principal provisioned before its group
+    # existed keeps the old set through any number of `fleetix restart`s — and the
+    # symptom is `status=203/EXEC` on a file that is plainly there.
+    if status.running:
+        pids = sysops.unit_pids(status.uid, UNIT) or []
+        own = sysops.gid_of(provision.own_group(name))
+        carried = sysops.process_groups(pids[0]) if pids else None
+        if own is not None and carried is not None and own not in carried:
+            checks.append(Check(
+                f"{name}: own group", FAIL,
+                f"its process lacks {provision.own_group(name)} ({own}), so it "
+                f"cannot use anything an operator writes into its home. Run: "
+                f"sudo systemctl restart user@{status.uid}.service",
+            ))
+        elif own is not None and carried is not None:
+            checks.append(Check(f"{name}: own group", OK,
+                                f"carries {provision.own_group(name)} ({own})"))
+
+    # A principal declared as an operator has to actually carry that group. It
+    # is set when a process starts, and a user unit inherits from its *user
+    # manager* — so `usermod` followed by `fleetix restart` looks like it worked
+    # and changes nothing. hr hit exactly this: it did the work, could not write,
+    # and reported "lacks active fleet-ops group", which was true.
+    if name in config.ops_principals and status.running:
+        pids = sysops.unit_pids(status.uid, UNIT) or []
+        wanted = sysops.gid_of(config.ops_group)
+        carried = sysops.process_groups(pids[0]) if pids else None
+        if wanted is not None and carried is not None and wanted not in carried:
+            checks.append(Check(
+                f"{name}: operator group", FAIL,
+                f"declared an operator but its running process lacks {config.ops_group} "
+                f"({wanted}) — group membership is set at start and a user unit "
+                f"inherits from its manager. Run: sudo systemctl restart "
+                f"user@{status.uid}.service",
+            ))
+        elif wanted is not None and carried is not None:
+            checks.append(Check(f"{name}: operator group", OK,
+                                f"carries {config.ops_group} ({wanted})"))
+
     # Who may reach into this home, and whether a credential is still its own.
     # The ACL is what lets an operator work without sudo; the 0600 modes are the
     # only thing keeping credentials out of that same reach, so they are checked

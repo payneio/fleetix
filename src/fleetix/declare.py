@@ -138,14 +138,30 @@ def converge(spec: Spec, home: Path, changes: list[Change]) -> None:
         scratch.replace(target)
 
 
-def plan_text(spec: Spec, changes: list[Change], provisioning: bool) -> str:
+def secrets_differ(spec: Spec, recorded: tuple[str, ...]) -> bool:
+    """Whether the declaration asks for credentials the principal does not hold.
+
+    The registry records credential *names*, which is the same shape a
+    declaration uses, so this compares like with like — and never sees a value.
+    Without it, repointing an agent at a new key would change the declaration and
+    nothing else, which is the kind of silent half-change this design exists to
+    avoid.
+    """
+    return set(spec.secrets) != set(recorded)
+
+
+def plan_text(spec: Spec, changes: list[Change], provisioning: bool,
+              resecret: bool = False) -> str:
     lines = []
+    if resecret and not provisioning:
+        lines.append(f"   grant   {', '.join(spec.secrets) or 'nothing'}  "
+                     "(names; fleetixd resolves)")
     if provisioning:
         lines.append(f"   create  the principal {spec.name}"
                      + (f" — {spec.description}" if spec.description else ""))
         if spec.secrets:
             lines.append(f"   grant   {', '.join(spec.secrets)}  (names; fleetixd resolves)")
     lines += [str(change) for change in changes]
-    if changes:
+    if changes or resecret:
         lines.append("  restart  fleet-agent")
     return "\n".join(lines) or "   nothing to do — the home already matches"

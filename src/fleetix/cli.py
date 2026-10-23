@@ -475,7 +475,9 @@ def apply(
         raise typer.Exit(1)
 
     home = provision.home_of(name)
-    exists = registry.get(name) is not None
+    person = registry.get(name)
+    exists = person is not None
+    resecret = exists and declare.secrets_differ(spec, person.credentials)
     # Diff even when the principal is new: the home does not exist yet, so every
     # declared file reads as a create, and the plan says what it will actually
     # become rather than only that it will exist.
@@ -483,7 +485,8 @@ def apply(
 
     if plan:
         console.print(f"[bold]fleetix apply {name}[/bold] would:")
-        console.print(declare.plan_text(spec, changes, provisioning=not exists))
+        console.print(declare.plan_text(spec, changes, provisioning=not exists,
+                                        resecret=resecret))
         return
 
     if not exists:
@@ -494,8 +497,17 @@ def apply(
         }, lambda: {"ok": True})
         changes = declare.diff(spec, home)
 
+    if resecret:
+        _privileged({"verb": "secrets", "name": name, "secrets": spec.secrets},
+                    lambda: {"ok": True})
+        _say(f"granted {', '.join(spec.secrets)}")
+
     if not changes:
-        console.print(f"{name}: already matches its declaration")
+        if resecret:
+            _privileged({"verb": "restart", "name": name}, lambda: {"ok": True})
+            console.print(f"\n[green]{name}: credentials updated, restarted.[/green]")
+        else:
+            console.print(f"{name}: already matches its declaration")
         return
 
     try:

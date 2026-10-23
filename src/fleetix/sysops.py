@@ -119,6 +119,33 @@ def group_exists(group: str) -> bool:
     return run("getent", "group", group).ok
 
 
+def process_groups(pid: int) -> set[int] | None:
+    """The supplementary gids a running process actually carries.
+
+    Not the same question as `group_members`: membership is set when a process
+    starts, so a principal added to a group afterwards keeps the old set until
+    something restarts it — and for a user unit, "something" means its *user
+    manager*, not the unit.
+    """
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("Groups:"):
+                return {int(g) for g in line.split(":", 1)[1].split()}
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def gid_of(group: str) -> int | None:
+    result = run("getent", "group", group)
+    if not result.ok or result.out.count(":") < 2:
+        return None
+    try:
+        return int(result.out.split(":")[2])
+    except (IndexError, ValueError):
+        return None
+
+
 def group_members(group: str) -> list[str]:
     """Members of a group, from its passwd entry. Does not include anyone whose
     *primary* group it is — which is correct here: the operator group is never a
