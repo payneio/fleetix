@@ -151,7 +151,7 @@ def _unit(name: str, verb: str, now: bool = False) -> dict[str, Any]:
 def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
     verb = request.get("verb")
     if verb not in ("provision", "secrets", "pause", "resume", "restart", "retire",
-                    "doctor"):
+                    "doctor", "describe"):
         raise Refused("unknown verb")
 
     if verb == "doctor":
@@ -197,6 +197,12 @@ def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
         )
         registry.update(name, credentials=[provision.spec(v, s) for v, s in pairs])
         return {"ok": True, "name": name, "credentials": sorted(values)}
+
+    if verb == "describe":
+        if registry.get(name) is None:
+            raise Refused(f"no such principal: {name}")
+        registry.update(name, description=_description(request))
+        return {"ok": True, "name": name, "description": _description(request)}
 
     if verb == "retire":
         retired = provision.retire(

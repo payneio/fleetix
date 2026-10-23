@@ -170,7 +170,16 @@ caller can furnish a fully-credentialed principal while holding no credential â€
 "may create agents" and "may read secrets" are different authorities.
 
 `SO_PEERCRED` says which uid asked, attested by the kernel, and every request is
-logged with it. The CLI routes through the socket whenever it is not already
+logged with it.
+
+**The daemon runs from its installed copy, not from a checkout.** After changing
+`fleetixd`, reinstall it â€” and `--no-cache`, or uv reuses the build it already
+has for an unchanged version number and the edit silently does not land:
+
+```bash
+sudo uv tool install --force --no-cache --from /data/repos/fleetix fleetix
+sudo install -o root -g root -m 0755 /root/.local/bin/fleetixd /usr/local/bin/fleetixd
+``` The CLI routes through the socket whenever it is not already
 root, so `fleetix restart planner` is the same command either way.
 
 `retire` retires the *principal*. Its docket credential, any wild-life token and

@@ -85,6 +85,6 @@ def test_the_verb_set_is_closed():
     import inspect
     source = inspect.getsource(daemon.serve)
     assert '"provision", "secrets", "pause", "resume", "restart", "retire"' in source
-    assert '"doctor"' in source   # read-only, returns checks rather than running anything
+    assert '"doctor"' in source and '"describe"' in source   # read-only, returns checks rather than running anything
     for forbidden in ("exec", "argv", "shell", "command"):
         assert f'"{forbidden}"' not in source

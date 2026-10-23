@@ -511,6 +511,30 @@ def apply(
     console.print(f"\n[green]{name}: {len(changes)} change(s), restarted.[/green]")
 
 
+@app.command()
+def describe(
+    name: str,
+    description: str = typer.Argument(..., help="one line: what this principal is for"),
+) -> None:
+    """Say what a principal is for. `ls` prints it.
+
+    Without one the roster says an agent is alive and nothing about why it
+    exists — which is how a fleet ends up with principals nobody can account for.
+    `notes` is the longer story; this is the line that fits in a column.
+    """
+    config = _config()
+    registry = _registry(config)
+    person = _principal_or_exit(registry, name)
+
+    def direct() -> dict:
+        registry.update(person.name, description=description)
+        return {"ok": True}
+
+    _privileged({"verb": "describe", "name": person.name,
+                 "description": description}, direct)
+    console.print(f"{person.name}: {description}")
+
+
 @app.command("rewrite-home")
 def rewrite_home(
     names: list[str] = typer.Argument(None, help="principals; every active one if none"),
