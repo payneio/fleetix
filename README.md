@@ -113,8 +113,8 @@ does not: ask whatever the agent talks to.
 Operating it needs no `sudo`. A principal's unit sets `NoNewPrivileges`, so an
 agent that manages the fleet cannot use `sudo` at all — it can only ask something
 that already is privileged. `fleetixd` is that: socket-activated, root for one
-request, six verbs (`provision`, `secrets`, `pause`, `resume`, `restart`,
-`retire`), none of which takes a command or knows what a harness is. Membership
+request, seven verbs (`provision`, `secrets`, `pause`, `resume`, `restart`,
+`retire`, `doctor`), none of which takes a command or knows what a harness is. Membership
 of `fleet-ops` is the whole authority, and secrets cross it as *names*, so a
 caller can furnish a credentialed principal while holding no credential.
 

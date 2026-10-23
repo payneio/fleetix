@@ -141,8 +141,21 @@ def _unit(name: str, verb: str, now: bool = False) -> dict[str, Any]:
 
 def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
     verb = request.get("verb")
-    if verb not in ("provision", "secrets", "pause", "resume", "restart", "retire"):
+    if verb not in ("provision", "secrets", "pause", "resume", "restart", "retire",
+                    "doctor"):
         raise Refused("unknown verb")
+
+    if verb == "doctor":
+        # Read-only, and the whole fleet rather than one principal — doctor's
+        # discipline is that it never reports a check it could not make, which
+        # is exactly what it cannot honour from an unprivileged caller.
+        from fleetix import doctor as doctor_mod
+        registry = Registry.load(config.registry_path)
+        return {"ok": True, "checks": [
+            {"name": c.name, "state": c.state, "detail": c.detail}
+            for c in doctor_mod.run(config, registry)
+        ]}
+
     name = _name(request)
     _not_the_caller(name, caller)
     registry = Registry.load(config.registry_path)

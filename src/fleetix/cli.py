@@ -254,9 +254,25 @@ def logs(
 @app.command()
 def doctor() -> None:
     """Check the things that have gone wrong here before."""
+    if not ops.am_root():
+        try:
+            reply = ops.ask({"verb": "doctor", "name": "fleet"})
+        except ops.Unreachable as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        if not reply.get("ok"):
+            console.print(f"[red]{reply.get('error')}[/red]")
+            raise typer.Exit(1)
+        checks = [doctor_mod.Check(c["name"], c["state"], c.get("detail", ""))
+                  for c in reply["checks"]]
+        _print_checks(checks)
+        return
     config = _config()
     registry = _registry(config)
-    checks = doctor_mod.run(config, registry)
+    _print_checks(doctor_mod.run(config, registry))
+
+
+def _print_checks(checks) -> None:
     marks = {"ok": "[green]ok  [/green]", "warn": "[yellow]warn[/yellow]", "fail": "[red]FAIL[/red]"}
     for check in checks:
         console.print(f"{marks[check.state]}  {check.name:<24} {check.detail}")

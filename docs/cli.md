@@ -156,8 +156,10 @@ A principal is never a member — `doctor` fails if one is, because that princip
 could then reach every other home through the ACL and nothing else about the
 fleet would look different.
 
-Six verbs: `provision`, `secrets`, `pause`, `resume`, `restart`, `retire`. **None
-takes a command and none knows what a harness is.** Furnishing an agent — prompt,
+Seven verbs: `provision`, `secrets`, `pause`, `resume`, `restart`, `retire`, and
+`doctor` — which is read-only and returns checks, so the report keeps its rule of
+never naming a check it could not make. **None takes a command and none knows
+what a harness is.** Furnishing an agent — prompt,
 skills, tools, installing its runtime — is file work an operator does directly
 through the home ACL, and anything that must run *as* the principal goes in
 `~/agent`, which its unit already runs as it. Keeping that out is what stops this
