@@ -136,6 +136,45 @@ restart_sec    = 10
 secret_command = "wildpc secret get {name}"
 ```
 
+## Operating without sudo
+
+Creating a uid is a capability, not a file permission, so no group can express
+it. And a principal's unit sets `NoNewPrivileges`, so sudo, setuid and file
+capabilities cannot take effect from one — an agent that manages the fleet
+cannot *become* privileged, only ask something that already is.
+
+`fleetixd` is that something. It is socket-activated, so it is root only for the
+length of one request, and systemd owns the socket's group and mode so there is
+no window where they are wrong:
+
+```
+/run/fleetix/fleetixd.sock   srw-rw----  root:fleet-ops
+```
+
+Membership of `fleet-ops` is the whole authority, and `gpasswd -d` takes it away.
+A principal is never a member — `doctor` fails if one is, because that principal
+could then reach every other home through the ACL and nothing else about the
+fleet would look different.
+
+Six verbs: `provision`, `secrets`, `pause`, `resume`, `restart`, `retire`. **None
+takes a command and none knows what a harness is.** Furnishing an agent — prompt,
+skills, tools, installing its runtime — is file work an operator does directly
+through the home ACL, and anything that must run *as* the principal goes in
+`~/agent`, which its unit already runs as it. Keeping that out is what stops this
+growing an opinion every time a new assistant appears.
+
+Secrets cross as **names**, never values; the daemon resolves them itself. So a
+caller can furnish a fully-credentialed principal while holding no credential —
+"may create agents" and "may read secrets" are different authorities.
+
+`SO_PEERCRED` says which uid asked, attested by the kernel, and every request is
+logged with it. The CLI routes through the socket whenever it is not already
+root, so `fleetix restart planner` is the same command either way.
+
+`retire` retires the *principal*. Its docket credential, any wild-life token and
+any shared secret it held are still live; those are revoked where they were
+issued.
+
 `state_dir/<name>/last-exit` is written by the principal's unit (`ExecStopPost`)
 each time it stops: systemd's result, the exit code and status, whether the stub
 was still in place, and when. It is world-readable because the operator reading

@@ -31,7 +31,7 @@ from rich.table import Table
 from rich.text import Text
 
 from fleetix import doctor as doctor_mod
-from fleetix import fleet, paths, provision, sysops
+from fleetix import fleet, ops, paths, provision, sysops
 from fleetix.config import Config, load, parse_secret
 from fleetix.registry import PolicyError, Registry
 
@@ -307,6 +307,17 @@ def provision_(
         description=description, notes=notes, emit=_say,
     )
 
+    if not plan and not ops.am_root():
+        # The account, the credential file and the unit all need root. Ask.
+        reply = _privileged({
+            "verb": "provision", "name": name, "description": description,
+            "principal_id": principal_id, "restart_sec": restart_sec,
+            "secrets": list(secret),
+        }, lambda: {"ok": True})
+        console.print(f"\n[green]{name} is a principal (uid {reply.get('uid')}), "
+                      "and unarmed.[/green]")
+        raise typer.Exit(0)
+
     if plan:
         console.print(f"[bold]fleetix provision {name}[/bold] would:")
         for step in worker.describe():
@@ -351,12 +362,20 @@ def retire(
         console.print("[dim]The uid is never freed and never reused: journal entries and "
                       "files it left behind keep that number.[/dim]")
         typer.confirm("Continue", abort=True)
-    try:
-        retired = provision.retire(config, registry, name, purge_home=purge_home, emit=_say)
-    except (PolicyError, sysops.Denied) as exc:
-        console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1)
-    console.print(f"\n[green]{retired.name} retired {retired.valid_to}.[/green]")
+    def direct() -> dict:
+        try:
+            retired = provision.retire(config, registry, name,
+                                       purge_home=purge_home, emit=_say)
+        except (PolicyError, sysops.Denied) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        return {"ok": True, "valid_to": str(retired.valid_to)}
+
+    reply = _privileged({"verb": "retire", "name": name, "purge_home": purge_home}, direct)
+    console.print(f"\n[green]{name} retired {reply.get('valid_to')}.[/green]")
+    console.print("[dim]The principal is retired. Its docket credential, any "
+                  "wild-life token and any shared secret it held are still live — "
+                  "those are revoked where they were issued.[/dim]")
 
 
 @app.command()
@@ -380,15 +399,38 @@ def resume(name: str) -> None:
     _unit(name, "enable", now=True)
 
 
+def _privileged(request: dict, direct) -> dict:
+    """Do it, or ask fleetixd to. The caller never has to know which."""
+    if ops.am_root():
+        return direct()
+    try:
+        reply = ops.ask(request)
+    except ops.Unreachable as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    if not reply.get("ok"):
+        console.print(f"[red]{reply.get('error', 'refused')}[/red]")
+        raise typer.Exit(1)
+    for line in reply.get("said", []):
+        _say(line)
+    return reply
+
+
 def _unit(name: str, verb: str, now: bool = False) -> None:
     config = _config()
     registry = _registry(config)
     person = _principal_or_exit(registry, name)
-    args = ["systemctl", "--user", verb] + (["--now"] if now else []) + [provision.UNIT]
-    result = sysops.as_user(person.name, *args)
-    if not result.ok:
-        console.print(f"[red]{result.err or result.out}[/red]")
-        raise typer.Exit(1)
+    asked = {"restart": "restart", "disable": "pause", "enable": "resume"}[verb]
+
+    def direct() -> dict:
+        args = ["systemctl", "--user", verb] + (["--now"] if now else []) + [provision.UNIT]
+        result = sysops.as_user(person.name, *args)
+        if not result.ok:
+            console.print(f"[red]{result.err or result.out}[/red]")
+            raise typer.Exit(1)
+        return {"ok": True}
+
+    _privileged({"verb": asked, "name": person.name}, direct)
     done = verb + ("ed" if verb.endswith("t") else "d")
     console.print(f"{person.name}: {done} — see [bold]fleetix logs {person.name}[/bold]")
 
@@ -500,11 +542,14 @@ def init(
         _say(f"wrote {config_file}")
 
     provision.ensure_shared_dir(load(), _say)
+    provision.ensure_ops(load(), _say)
 
     console.print("\n[green]fleetix is set up.[/green] "
                   "The repo holds code; the fleet lives on the box.")
     console.print(f"  registry  {registry_path}")
     console.print(f"  settings  {config_file}")
+    console.print(f"  operators {load().ops_group} — `usermod -a -G "
+                  f"{load().ops_group} <you>`, then log in again")
 
 
 def main() -> None:

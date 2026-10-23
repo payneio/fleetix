@@ -1,0 +1,17 @@
+[Unit]
+Description=Fleetix privileged operation (%i)
+
+[Service]
+Type=oneshot
+# The connection is stdin; the daemon reads SO_PEERCRED from it to learn which
+# uid asked, which the kernel attests rather than the caller claiming.
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+ExecStart=@FLEETIXD@ serve-one
+# A fixed environment, deliberately. Every fleetix setting is overridable as
+# FLEETIX_<KEY> — secret_command among them — so anything inherited here would
+# be a way to make this run an arbitrary command as root.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+UnsetEnvironment=FLEETIX_SECRET_COMMAND FLEETIX_MACHINE_CONFIG FLEETIX_REGISTRY_PATH XDG_CONFIG_HOME
+TimeoutStartSec=300

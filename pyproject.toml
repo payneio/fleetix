@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 fleetix = "fleetix.cli:main"
+fleetixd = "fleetix.daemon:main"
 
 [build-system]
 requires = ["hatchling"]

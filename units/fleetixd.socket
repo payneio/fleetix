@@ -1,0 +1,18 @@
+[Unit]
+Description=Fleetix privileged operations
+Documentation=file:///data/repos/fleetix/docs/cli.md
+
+[Socket]
+ListenStream=/run/fleetix/fleetixd.sock
+# The group is the authority. Membership is what lets an operator — or an agent
+# that manages the fleet — act without sudo, and `gpasswd -d` is what takes it
+# away. systemd owns these modes, so there is no chmod-at-startup window.
+SocketUser=root
+SocketGroup=fleet-ops
+SocketMode=0660
+# One connection, one service instance: nothing privileged is left running
+# between requests.
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

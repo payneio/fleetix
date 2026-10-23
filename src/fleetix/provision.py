@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+import shutil
 from datetime import date
 from pathlib import Path
 from typing import Callable
@@ -111,6 +112,11 @@ WantedBy=default.target
 
 UNIT = "fleet-agent.service"
 
+def home_of(name: str) -> Path:
+    """A principal's home. One place, so nothing guesses it differently."""
+    return Path(f"/home/{name}")
+
+
 def own_group(name: str) -> str:
     """A principal's own group. Files written into its home inherit this through
     the set-gid bit, so an operator's writes land usable by the principal."""
@@ -152,6 +158,29 @@ def ensure_shared_dir(config: Config, emit: Emit = _noop) -> None:
         emit(f"created group {config.group} (gid {config.gid})")
     sysops.sudo("install", "-d", "-o", "root", "-g", config.group, "-m", "0755",
                 str(config.shared_dir))
+
+
+def ensure_ops(config: Config, emit: Emit = _noop) -> None:
+    """The group, the socket directory and the units `fleetixd` needs.
+
+    Without these every operation needs sudo, which an agent cannot use at all.
+    Membership of the group is the whole authority; nothing here grants it.
+    """
+    sysops.ensure_group(config.ops_group)
+    sysops.sudo("install", "-d", "-o", "root", "-g", "root", "-m", "0755", "/run/fleetix")
+
+    units = Path(__file__).resolve().parents[2] / "units"
+    binary = shutil.which("fleetixd") or "/usr/local/bin/fleetixd"
+    for unit in ("fleetixd.socket", "fleetixd@.service"):
+        source = units / unit
+        if not source.is_file():
+            emit(f"!! {source} missing — install the units by hand")
+            continue
+        text = source.read_text().replace("@FLEETIXD@", binary)
+        sysops.write_privileged(Path("/etc/systemd/system") / unit, text, "root:root", "0644")
+    sysops.sudo("systemctl", "daemon-reload", check=False)
+    sysops.sudo("systemctl", "enable", "--now", "fleetixd.socket", check=False)
+    emit(f"fleetixd listening on /run/fleetix/fleetixd.sock for {config.ops_group}")
 
 
 def ensure_state_dir(config: Config, name: str) -> None:
@@ -234,7 +263,7 @@ class Provisioner:
 
     def run(self) -> Principal:
         cfg, name = self.config, self.name
-        home = Path(f"/home/{name}")
+        home = home_of(name)
 
         # Credentials are read before the account exists: a failure here should
         # not leave a half-provisioned principal behind.
@@ -346,7 +375,7 @@ def rewrite_home(config: Config, name: str, emit: Emit = _noop) -> None:
     touched — modes on files stay whatever they were, which is why the 0600
     credential files remain the principal's alone.
     """
-    home = Path(f"/home/{name}")
+    home = home_of(name)
     if sysops.stat_privileged(home) is None:
         emit(f"!! {name}: no home at {home}")
         return
@@ -366,7 +395,7 @@ def rewrite_unit(config: Config, name: str, emit: Emit = _noop) -> None:
     do. A daemon-reload is enough: systemd takes the new ExecStopPost for the next
     stop without the agent being restarted to get it.
     """
-    home = Path(f"/home/{name}")
+    home = home_of(name)
     current = sysops.read_privileged(home / f".config/systemd/user/{UNIT}") or ""
     match = _RESTART_SEC.search(current)
     restart_sec = int(match.group(1)) if match else config.restart_sec

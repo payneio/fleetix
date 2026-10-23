@@ -103,6 +103,52 @@ def _ops_group(config: Config, registry: Registry) -> list[Check]:
                   f"{config.ops_group}: {len(members)} member(s), no principal among them")]
 
 
+def _fleetixd(config: Config) -> list[Check]:
+    """The socket, and who it is open to.
+
+    This is the whole unprivileged path: if its mode or group is wrong the fleet
+    is either unoperable without sudo, or operable by anyone. systemd sets both
+    from the unit, so a wrong answer here means the unit on disk is not the one
+    fleetix ships.
+    """
+    path = Path("/run/fleetix/fleetixd.sock")
+    stat = sysops.stat_privileged(path)
+    if stat is None:
+        return [Check("fleetixd", WARN,
+                      f"{path} is not there — every privileged operation needs sudo, "
+                      "and an agent cannot use sudo at all")]
+    mode, owner, group = stat
+    if group != config.ops_group or mode not in ("660", "0660"):
+        return [Check("fleetixd", FAIL,
+                      f"{path} is {mode} {owner}:{group}, wanted 0660 root:"
+                      f"{config.ops_group}")]
+    checks = [Check("fleetixd", OK, f"{path} 0660 root:{config.ops_group}")]
+
+    # The unit runs this as root. If anyone else can write it, that is root for
+    # them — which would quietly undo the point of the group being the authority.
+    binary = None
+    unit = Path("/etc/systemd/system/fleetixd@.service")
+    if unit.is_file():
+        for line in unit.read_text().splitlines():
+            if line.startswith("ExecStart="):
+                binary = Path(line.split("=", 1)[1].split()[0])
+    if binary is not None:
+        stat = sysops.stat_privileged(binary)
+        if stat is None:
+            checks.append(Check("fleetixd: binary", FAIL, f"{binary} is not there"))
+        else:
+            mode, owner, _ = stat
+            writable_by_other = owner != "root" or mode[-2] in "2367" or mode[-1] in "2367"
+            checks.append(
+                Check("fleetixd: binary", WARN,
+                      f"{binary} is {mode} {owner} — root runs it, so whoever can "
+                      "write it can be root. Install it root-owned.")
+                if writable_by_other else
+                Check("fleetixd: binary", OK, f"{binary} {mode} {owner}")
+            )
+    return checks
+
+
 def _registry_vs_machine(config: Config, registry: Registry) -> list[Check]:
     checks = []
     accounts = sysops.accounts_in_range(config.uid_min, config.uid_max)
@@ -307,6 +353,7 @@ def run(config: Config, registry: Registry) -> list[Check]:
         )]
     checks += _shared_dir(config)
     checks += _ops_group(config, registry)
+    checks += _fleetixd(config)
     checks += _registry_vs_machine(config, registry)
     for status in fleet.gather(config, registry, include_retired=False):
         checks += _principal(status, config)
