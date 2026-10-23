@@ -39,6 +39,10 @@ class Config:
     state_dir: Path = Path("/var/lib/fleetix/state")
     group: str = "fleet"
     gid: int = 40000
+    #: Operators and any agent that manages the fleet. Reaches every principal's
+    #: home through an ACL, and (once fleetixd exists) its socket. A principal is
+    #: never a member — that is what keeps one from reading another's home.
+    ops_group: str = "fleet-ops"
     uid_min: int = 40000
     uid_max: int = 40999
     #: How long systemd waits before starting `~/agent` again after it exits.

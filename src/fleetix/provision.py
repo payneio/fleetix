@@ -111,6 +111,12 @@ WantedBy=default.target
 
 UNIT = "fleet-agent.service"
 
+def own_group(name: str) -> str:
+    """A principal's own group. Files written into its home inherit this through
+    the set-gid bit, so an operator's writes land usable by the principal."""
+    return f"p-{name}"
+
+
 #: The file under `state_dir/<name>/` that the unit's ExecStopPost writes.
 EXIT_RECORD = "last-exit"
 
@@ -213,7 +219,9 @@ class Provisioner:
             f"ensure {self.config.shared_dir} exists (root:{self.config.group} 0755)",
             f"allocate uid {uid} to {self.name} and bump next_uid to {uid + 1}",
             f"useradd -u {uid} -g {self.config.group} -m -d {home}",
-            f"chmod 0700 {home}; loginctl enable-linger {self.name}",
+            f"groupadd {own_group(self.name)}; chgrp it {home}; chmod 2770 {home}",
+            f"setfacl g:{self.config.ops_group}:rwx (and default) on {home}",
+            f"loginctl enable-linger {self.name}",
             f"write {home}/.config/fleet/env 0600 with {names}",
             f"write {home}/agent 0700 — an unarmed stub; replace it to install an agent",
             f"write {home}/.config/systemd/user/{UNIT} (Restart=always, "
@@ -249,9 +257,20 @@ class Provisioner:
         # No colon in the comment: useradd rejects it.
         sysops.sudo("useradd", "-u", str(uid), "-g", cfg.group, "-m", "-d", str(home),
                     "-s", "/bin/bash", "-c", f"Fleetix principal {name}", name)
-        sysops.sudo("chmod", "0700", str(home))       # no principal reads another's
+        # Its own group, and the home set-gid to it: anything an operator writes
+        # into the home is then usable by the principal without a chown, which is
+        # the one thing no amount of group membership can grant.
+        own = own_group(name)
+        sysops.ensure_group(own)
+        sysops.add_to_group(name, own)
+        sysops.sudo("chgrp", own, str(home))
+        sysops.sudo("chmod", "2770", str(home))   # no *principal* reads another's
+        # Operators reach in by ACL rather than by being in its group, so widening
+        # who may operate never widens what the principals can see of each other.
+        sysops.grant_acl(home, cfg.ops_group)
         sysops.sudo("loginctl", "enable-linger", name)  # its own `systemctl --user`
-        self.emit(f"principal {name} (uid {uid}), home 0700, lingering")
+        self.emit(f"principal {name} (uid {uid}), home 2770 {name}:{own}, "
+                  f"{cfg.ops_group} by ACL, lingering")
 
         ensure_state_dir(cfg, name)
         write_home(cfg, name, home, values, self._restart_sec, self.emit)
@@ -315,6 +334,29 @@ def write_unit(config: Config, name: str, home: Path, restart_sec: int) -> None:
 
 
 _RESTART_SEC = re.compile(r"^RestartSec=(\d+)\s*$", re.MULTILINE)
+
+
+def rewrite_home(config: Config, name: str, emit: Emit = _noop) -> None:
+    """Lay today's home layout over an older one, without disturbing its contents.
+
+    Homes provisioned before operators existed are `0700 <name>:fleet`: nothing
+    but the principal can reach them, so every operation needs sudo. This gives
+    the principal its own group, sets the home set-gid to it so anything written
+    in lands usable, and grants the operator group an ACL. Nothing inside is
+    touched — modes on files stay whatever they were, which is why the 0600
+    credential files remain the principal's alone.
+    """
+    home = Path(f"/home/{name}")
+    if sysops.stat_privileged(home) is None:
+        emit(f"!! {name}: no home at {home}")
+        return
+    own = own_group(name)
+    sysops.ensure_group(own)
+    sysops.add_to_group(name, own)
+    sysops.sudo("chgrp", own, str(home))
+    sysops.sudo("chmod", "2770", str(home))
+    sysops.grant_acl(home, config.ops_group)
+    emit(f"{name}: home 2770 {name}:{own}, {config.ops_group} by ACL")
 
 
 def rewrite_unit(config: Config, name: str, emit: Emit = _noop) -> None:

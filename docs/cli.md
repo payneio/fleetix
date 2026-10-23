@@ -143,6 +143,16 @@ it without `sudo` is the point, and nothing in it is secret. The principal can
 edit its unit, so the record is its account of a stop, not evidence — liveness is
 always read from the kernel, and the record only explains a stop.
 
+Every one of these may also be given as `FLEETIX_<NAME>` in the environment,
+which is why **`fleetix` must never be the target of a `sudo` rule**:
+`secret_command` is a setting, so `FLEETIX_SECRET_COMMAND=… sudo fleetix …` runs
+whatever it names as root. `FLEETIX_MACHINE_CONFIG` and `XDG_CONFIG_HOME` reach
+the same place by pointing the config elsewhere. A grant that looks like "may
+provision principals" is a grant of root unless the environment is sealed, and
+sealing an environment is harder than not needing to. Privileged operations go
+through `fleetixd`, which takes data rather than a command and runs with a fixed
+environment.
+
 There is deliberately no url, no port and no runtime in that list. Fleetix does
 not know what an agent talks to or what it is written in, and a setting is a way
 of knowing.

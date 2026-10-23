@@ -119,6 +119,53 @@ def group_exists(group: str) -> bool:
     return run("getent", "group", group).ok
 
 
+def group_members(group: str) -> list[str]:
+    """Members of a group, from its passwd entry. Does not include anyone whose
+    *primary* group it is — which is correct here: the operator group is never a
+    primary group, and a principal's own group is never an operator's."""
+    result = run("getent", "group", group)
+    if not result.ok or ":" not in result.out:
+        return []
+    members = result.out.strip().split(":")[-1]
+    return [m for m in members.split(",") if m]
+
+
+def ensure_group(group: str) -> None:
+    """Create a group if it is missing. Idempotent; the gid is the system's to pick."""
+    if not group_exists(group):
+        sudo("groupadd", group, check=False)
+
+
+def add_to_group(name: str, group: str) -> None:
+    sudo("usermod", "-a", "-G", group, name, check=False)
+
+
+def grant_acl(path: Path, group: str, perms: str = "rwx") -> None:
+    """Let `group` reach inside a directory it does not own, now and in future.
+
+    Two entries: the access ACL so the directory itself is traversable, and the
+    default ACL so directories created under it inherit the grant. Files are not
+    covered by the default in any useful way — the mask is taken from the mode the
+    creating process asked for, so anything written 0600 stays private whatever we
+    put here. That is deliberate: credentials keep their own modes and the ACL
+    never overrides them.
+    """
+    sudo("setfacl", "-m", f"g:{group}:{perms}", str(path), check=False)
+    sudo("setfacl", "-d", "-m", f"g:{group}:{perms}", str(path), check=False)
+
+
+def acl_groups(path: Path) -> dict[str, str]:
+    """Named-group entries on a path's access ACL: group -> permissions."""
+    result = run("getfacl", "-cE", str(path))
+    out: dict[str, str] = {}
+    for line in result.out.splitlines():
+        if line.startswith("group:") and line.count(":") >= 2:
+            _, group, perms = line.split(":", 2)
+            if group:
+                out[group] = perms
+    return out
+
+
 # ---------------------------------------------------------------- files
 
 

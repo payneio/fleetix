@@ -81,6 +81,28 @@ def _shared_dir(config: Config) -> list[Check]:
     return [Check("shared dir", OK, f"{config.shared_dir} is 755 root:{config.group}")]
 
 
+def _ops_group(config: Config, registry: Registry) -> list[Check]:
+    """No principal may be an operator.
+
+    Operators reach every home by ACL. A principal that joined that group could
+    read every other principal's home, which is the one property the uid boundary
+    exists to provide — and it would do so silently, because nothing else about
+    the fleet would look different.
+    """
+    if not sysops.group_exists(config.ops_group):
+        return [Check("operators", WARN,
+                      f"no {config.ops_group} group — every operation needs sudo")]
+    members = set(sysops.group_members(config.ops_group))
+    principals = {p.name for p in registry.principals(include_retired=False)}
+    both = sorted(members & principals)
+    return [Check("operators", FAIL,
+                  f"{', '.join(both)} are principals *and* in {config.ops_group} — "
+                  "each can read every other principal's home")
+            if both else
+            Check("operators", OK,
+                  f"{config.ops_group}: {len(members)} member(s), no principal among them")]
+
+
 def _registry_vs_machine(config: Config, registry: Registry) -> list[Check]:
     checks = []
     accounts = sysops.accounts_in_range(config.uid_min, config.uid_max)
@@ -120,7 +142,7 @@ def _registry_vs_machine(config: Config, registry: Registry) -> list[Check]:
     return checks
 
 
-def _principal(status: fleet.Status) -> list[Check]:
+def _principal(status: fleet.Status, config: Config) -> list[Check]:
     name = status.name
     checks = []
     if status.account is None:
@@ -135,7 +157,7 @@ def _principal(status: fleet.Status) -> list[Check]:
     home = Path(f"/home/{name}")
     wrong = []
     for path, mode, owner in (
-        (home, "700", name),
+        (home, "2770", name),
         (home / ".config/fleet/env", "600", name),
         (home / "agent", "700", name),
     ):
@@ -148,8 +170,33 @@ def _principal(status: fleet.Status) -> list[Check]:
             wrong.append(f"{path} is {actual_mode} {actual_owner}, wanted {mode} {owner}")
     checks.append(
         Check(f"{name}: modes", FAIL, "; ".join(wrong)) if wrong
-        else Check(f"{name}: modes", OK, "home 0700, credential 0600, agent 0700, all its own")
+        else Check(f"{name}: modes", OK, "home 2770, credential 0600, agent 0700, all its own")
     )
+
+    # Who may reach into this home, and whether a credential is still its own.
+    # The ACL is what lets an operator work without sudo; the 0600 modes are the
+    # only thing keeping credentials out of that same reach, so they are checked
+    # together — widening one without the other is the mistake worth catching.
+    acls = sysops.acl_groups(home)
+    if config.ops_group not in acls:
+        checks.append(Check(
+            f"{name}: operator access", WARN,
+            f"{config.ops_group} has no ACL on {home} — operating it needs sudo",
+        ))
+    else:
+        private = []
+        for path in (home / ".config/fleet", home / ".docket"):
+            if config.ops_group in sysops.acl_groups(path):
+                private.append(str(path))
+        checks.append(
+            Check(f"{name}: operator access", FAIL,
+                  f"{config.ops_group} can reach {', '.join(private)} — credentials "
+                  "are meant to stay the principal's alone")
+            if private else
+            Check(f"{name}: operator access", OK,
+                  f"{config.ops_group}:{acls[config.ops_group]} on the home; "
+                  "credential dirs untouched")
+        )
 
     # A runtime keeps its own config and cache under ~/.config. `install -d`
     # creates missing parents as root, so a principal could end up unable to
@@ -259,7 +306,8 @@ def run(config: Config, registry: Registry) -> list[Check]:
             "principal, so none was checked",
         )]
     checks += _shared_dir(config)
+    checks += _ops_group(config, registry)
     checks += _registry_vs_machine(config, registry)
     for status in fleet.gather(config, registry, include_retired=False):
-        checks += _principal(status)
+        checks += _principal(status, config)
     return checks

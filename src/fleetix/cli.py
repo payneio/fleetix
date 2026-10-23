@@ -393,6 +393,25 @@ def _unit(name: str, verb: str, now: bool = False) -> None:
     console.print(f"{person.name}: {done} — see [bold]fleetix logs {person.name}[/bold]")
 
 
+@app.command("rewrite-home")
+def rewrite_home(
+    names: list[str] = typer.Argument(None, help="principals; every active one if none"),
+) -> None:
+    """Give an older principal its own group and let operators reach its home.
+
+    Homes made before the operator group existed are reachable only by their
+    principal, so every operation on them needs sudo. This is the repair. It
+    changes who may reach *into* the home and nothing inside it — the credential
+    files keep their own modes, which is what keeps them private.
+    """
+    config = _config()
+    registry = _registry(config)
+    people = ([_principal_or_exit(registry, n) for n in names] if names
+              else registry.principals(include_retired=False))
+    for person in people:
+        provision.rewrite_home(config, person.name, _say)
+
+
 @app.command("rewrite-unit")
 def rewrite_unit(
     names: list[str] = typer.Argument(None, help="principals; every active one if none"),
