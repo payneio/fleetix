@@ -95,9 +95,11 @@ fleetix show <name>             one principal: row, agent, unit, journal
 fleetix logs <name> -f          journalctl _UID=<uid>
 fleetix doctor                  the checks below
 
-fleetix provision <name> --secret NAME=SECRET [--principal-id <id>] [--plan]
+fleetix provision <name> --secret NAME=SECRET [--description "…"] [--plan]
+fleetix apply <name> [--plan]    converge its home to what is declared for it
 fleetix retire <name> [--purge-home]
 fleetix restart|pause|resume|edit <name>
+fleetix rewrite-home|rewrite-unit [<name>…]
 ```
 
 A freshly provisioned principal is **unarmed**: it has a uid, a home, its
@@ -107,6 +109,20 @@ and `ls` says plainly which principals are waiting for one.
 
 `fleetix ls --json` is the join key for anything that knows about work. Fleetix
 does not: ask whatever the agent talks to.
+
+Operating it needs no `sudo`. A principal's unit sets `NoNewPrivileges`, so an
+agent that manages the fleet cannot use `sudo` at all — it can only ask something
+that already is privileged. `fleetixd` is that: socket-activated, root for one
+request, six verbs (`provision`, `secrets`, `pause`, `resume`, `restart`,
+`retire`), none of which takes a command or knows what a harness is. Membership
+of `fleet-ops` is the whole authority, and secrets cross it as *names*, so a
+caller can furnish a credentialed principal while holding no credential.
+
+Furnishing one is file work: `fleet-ops` reaches every home by ACL, and
+`fleetix apply` converges a home to what is declared for it in
+`/srv/fleet/declared/<name>/`. Anything that must run *as* the principal —
+installing its runtime, priming a cache — goes in `~/agent`, which its unit
+already runs as it.
 
 `fleetix doctor` checks what has actually gone wrong here, not a generic
 checklist: a retired Wild PC job re-armed by a later `apply`, a registry that

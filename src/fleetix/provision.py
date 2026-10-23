@@ -353,8 +353,15 @@ def write_home(
 
 
 def write_unit(config: Config, name: str, home: Path, restart_sec: int) -> None:
-    sysops.sudo("install", "-d", "-o", name, "-g", config.group, "-m", "0700",
-                str(home / ".config/systemd/user"))
+    # Each level explicitly. `install -d` creates missing parents with root's
+    # ownership and whatever umask is in force, which left `.config/systemd`
+    # as root:root 0770 — so the principal could not traverse into its own unit
+    # directory, systemd reported `fleet-agent.service does not exist`, and the
+    # account lingered without ever running. The same trap `.config` already
+    # guards against, one level deeper.
+    for directory, mode in ((".config/systemd", "0755"), (".config/systemd/user", "0700")):
+        sysops.sudo("install", "-d", "-o", name, "-g", config.group, "-m", mode,
+                    str(home / directory))
     sysops.write_privileged(
         home / f".config/systemd/user/{UNIT}",
         render_unit(config, name, restart_sec),

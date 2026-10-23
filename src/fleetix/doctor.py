@@ -16,7 +16,10 @@ from pathlib import Path
 
 from fleetix import fleet, sysops
 from fleetix.config import Config
-from fleetix.provision import EXIT_RECORD, FORBIDDEN, NO_RESTART_STATUS, UNIT
+from fleetix import provision
+from fleetix.provision import (
+    EXIT_RECORD, FORBIDDEN, NO_RESTART_STATUS, UNIT,
+)
 from fleetix.registry import Registry
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -205,7 +208,6 @@ def _principal(status: fleet.Status, config: Config) -> list[Check]:
     for path, mode, owner in (
         (home, "2770", name),
         (home / ".config/fleet/env", "600", name),
-        (home / "agent", "700", name),
     ):
         stat = sysops.stat_privileged(path)
         if stat is None:
@@ -214,6 +216,23 @@ def _principal(status: fleet.Status, config: Config) -> list[Check]:
         actual_mode, actual_owner, _ = stat
         if actual_mode != mode or actual_owner != owner:
             wrong.append(f"{path} is {actual_mode} {actual_owner}, wanted {mode} {owner}")
+
+    # `~/agent` is the exception: an operator may write it, so the owner may be
+    # one. What has to hold is that the principal can run it and nobody outside
+    # its own group can write it — ownership was only ever a proxy for that.
+    stat = sysops.stat_privileged(home / "agent")
+    if stat is None:
+        wrong.append(f"{home}/agent missing")
+    else:
+        actual_mode, actual_owner, actual_group = stat
+        bits = int(actual_mode[-3:], 8)
+        if actual_owner != name and actual_group != provision.own_group(name):
+            wrong.append(f"{home}/agent is {actual_owner}:{actual_group} — {name} "
+                         "cannot be given it without a chown")
+        elif not (bits & 0o100 or bits & 0o010):
+            wrong.append(f"{home}/agent is {actual_mode} — its unit cannot exec it")
+        elif bits & 0o002:
+            wrong.append(f"{home}/agent is {actual_mode} — world-writable")
     checks.append(
         Check(f"{name}: modes", FAIL, "; ".join(wrong)) if wrong
         else Check(f"{name}: modes", OK, "home 2770, credential 0600, agent 0700, all its own")

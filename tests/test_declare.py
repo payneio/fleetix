@@ -1,0 +1,93 @@
+"""Converging a home to what is declared for it."""
+
+
+from fleetix import declare, sysops
+from fleetix.config import Config
+from fleetix.declare import Change, Spec
+
+
+def _spec(tmp_path, files: dict) -> Spec:
+    root = tmp_path / "declared" / "sentry"
+    (root / "home").mkdir(parents=True)
+    for path, text in files.items():
+        target = root / "home" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    return Spec(name="sentry", root=root)
+
+
+def test_load_reads_names_not_values(tmp_path):
+    root = tmp_path / "sentry"
+    (root / "home").mkdir(parents=True)
+    (root / "principal.toml").write_text(
+        'description = "Watches CI"\n'
+        'principal_id = "7e1f8dc0-3cb0-468a-9633-f422a04237f8"\n'
+        'secrets = ["ANTHROPIC_API_KEY=AGENT_SENTRY_KEY"]\n'
+    )
+    config = Config(declared_dir=tmp_path)
+    spec = declare.load(config, "sentry")
+    assert spec.description == "Watches CI"
+    assert spec.secrets == ["ANTHROPIC_API_KEY=AGENT_SENTRY_KEY"]
+
+
+def test_diff_names_what_is_missing_and_what_differs(tmp_path, monkeypatch):
+    spec = _spec(tmp_path, {"agent": "#!/bin/sh\nloop\n", "SYSTEM.md": "be useful\n"})
+    home = tmp_path / "home"
+    (home).mkdir()
+    (home / "SYSTEM.md").write_text("be different\n")
+    monkeypatch.setattr(sysops, "read_privileged",
+                        lambda p, max_bytes=4096: p.read_text() if p.is_file() else None)
+    assert sorted(declare.diff(spec, home), key=lambda c: c.path) == [
+        Change("SYSTEM.md", "replace"), Change("agent", "create"),
+    ]
+
+
+def test_an_unchanged_home_needs_nothing(tmp_path, monkeypatch):
+    spec = _spec(tmp_path, {"SYSTEM.md": "same\n"})
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "SYSTEM.md").write_text("same\n")
+    monkeypatch.setattr(sysops, "read_privileged",
+                        lambda p, max_bytes=4096: p.read_text() if p.is_file() else None)
+    assert declare.diff(spec, home) == []
+
+
+def test_credentials_are_never_converged(tmp_path, monkeypatch):
+    """A declaration that names the credential file must not be able to write it:
+    those are fleetixd's, resolved from names, and the docket one the agent buys
+    for itself. Declaring them would be a way to put a value in git."""
+    spec = _spec(tmp_path, {
+        ".config/fleet/env": "TOKEN=sk-leak\n",
+        ".docket/credential": "dk_leak\n",
+        "workspaces/scratch": "x\n",
+        "SYSTEM.md": "fine\n",
+    })
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(sysops, "read_privileged", lambda p, max_bytes=4096: None)
+    assert [c.path for c in declare.diff(spec, home)] == ["SYSTEM.md"]
+
+
+def test_converge_makes_the_loop_executable(tmp_path, monkeypatch):
+    spec = _spec(tmp_path, {"agent": "#!/bin/sh\n", "SYSTEM.md": "x\n"})
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(sysops, "read_privileged", lambda p, max_bytes=4096: None)
+    changes = declare.diff(spec, home)
+    declare.converge(spec, home, changes)
+    assert (home / "agent").stat().st_mode & 0o777 == declare.AGENT_MODE
+    assert (home / "SYSTEM.md").stat().st_mode & 0o777 == declare.FILE_MODE
+    assert (home / "agent").read_text() == "#!/bin/sh\n"
+
+
+def test_nothing_is_ever_deleted(tmp_path, monkeypatch):
+    """The agent writes its own state into the same home; an apply that removed
+    what it did not mention would eat that."""
+    spec = _spec(tmp_path, {"SYSTEM.md": "x\n"})
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "notes-it-wrote").write_text("mine\n")
+    monkeypatch.setattr(sysops, "read_privileged",
+                        lambda p, max_bytes=4096: p.read_text() if p.is_file() else None)
+    declare.converge(spec, home, declare.diff(spec, home))
+    assert (home / "notes-it-wrote").exists()

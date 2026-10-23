@@ -31,7 +31,7 @@ from rich.table import Table
 from rich.text import Text
 
 from fleetix import doctor as doctor_mod
-from fleetix import fleet, ops, paths, provision, sysops
+from fleetix import declare, fleet, ops, paths, provision, sysops
 from fleetix.config import Config, load, parse_secret
 from fleetix.registry import PolicyError, Registry
 
@@ -435,6 +435,66 @@ def _unit(name: str, verb: str, now: bool = False) -> None:
     console.print(f"{person.name}: {done} — see [bold]fleetix logs {person.name}[/bold]")
 
 
+@app.command()
+def apply(
+    name: str,
+    plan: bool = typer.Option(False, "--plan", help="print what would change, change nothing"),
+) -> None:
+    """Converge a principal's home to what is declared for it.
+
+    The declaration is what the agent *is* — its loop, its prompt, its skills,
+    its settings. This writes the files directly (the operator group reaches
+    every home) and asks fleetixd only for what needs root: creating the
+    principal if it is new, and restarting it so the change takes.
+
+    Nothing is deleted. A declaration says what an agent should have, not
+    everything it may have — the agent writes its own state into the same home.
+    """
+    config = _config()
+    registry = _registry(config)
+    try:
+        spec = declare.load(config, name)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+
+    home = provision.home_of(name)
+    exists = registry.get(name) is not None
+    # Diff even when the principal is new: the home does not exist yet, so every
+    # declared file reads as a create, and the plan says what it will actually
+    # become rather than only that it will exist.
+    changes = declare.diff(spec, home)
+
+    if plan:
+        console.print(f"[bold]fleetix apply {name}[/bold] would:")
+        console.print(declare.plan_text(spec, changes, provisioning=not exists))
+        return
+
+    if not exists:
+        _privileged({
+            "verb": "provision", "name": name, "description": spec.description,
+            "principal_id": spec.principal_id, "restart_sec": spec.restart_sec,
+            "secrets": spec.secrets,
+        }, lambda: {"ok": True})
+        changes = declare.diff(spec, home)
+
+    if not changes:
+        console.print(f"{name}: already matches its declaration")
+        return
+
+    try:
+        declare.converge(spec, home, changes)
+    except OSError as exc:
+        console.print(f"[red]cannot write into {home}: {exc}[/red]")
+        console.print(f"[dim]reaching a home needs {config.ops_group}; a group "
+                      "joined in this session applies at the next login[/dim]")
+        raise typer.Exit(1)
+    for change in changes:
+        _say(str(change))
+    _privileged({"verb": "restart", "name": name}, lambda: {"ok": True})
+    console.print(f"\n[green]{name}: {len(changes)} change(s), restarted.[/green]")
+
+
 @app.command("rewrite-home")
 def rewrite_home(
     names: list[str] = typer.Argument(None, help="principals; every active one if none"),
@@ -533,13 +593,28 @@ def init(
             Registry.blank(registry_path).save()
             _say(f"created an empty registry at {registry_path}")
 
-    paths.user_config_dir().mkdir(parents=True, exist_ok=True)
-    config_file = paths.user_config_file()
-    if config_file.exists():
-        _say(f"settings already at {config_file}")
+    # Run under sudo, `Path.home()` is root's. Writing settings there would mean
+    # the operator's own fleetix never sees them, and root's dotfiles accumulate
+    # config nobody looks at. The machine file is the right home for a setup step.
+    if os.geteuid() == 0 and "SUDO_USER" in os.environ:
+        machine = paths.machine_config_file()
+        sysops.sudo("install", "-d", "-o", "root", "-g", "root", "-m", "0755",
+                    str(machine.parent))
+        if machine.exists():
+            _say(f"settings already at {machine}")
+        else:
+            sysops.write_privileged(machine, DEFAULT_CONFIG.format(registry=registry_path),
+                                    "root:root", "0644")
+            _say(f"wrote {machine}")
+        config_file = machine
     else:
-        config_file.write_text(DEFAULT_CONFIG.format(registry=registry_path))
-        _say(f"wrote {config_file}")
+        paths.user_config_dir().mkdir(parents=True, exist_ok=True)
+        config_file = paths.user_config_file()
+        if config_file.exists():
+            _say(f"settings already at {config_file}")
+        else:
+            config_file.write_text(DEFAULT_CONFIG.format(registry=registry_path))
+            _say(f"wrote {config_file}")
 
     provision.ensure_shared_dir(load(), _say)
     provision.ensure_ops(load(), _say)

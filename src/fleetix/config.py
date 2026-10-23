@@ -43,6 +43,10 @@ class Config:
     #: home through an ACL, and (once fleetixd exists) its socket. A principal is
     #: never a member — that is what keeps one from reading another's home.
     ops_group: str = "fleet-ops"
+    #: Where each principal is declared — `principal.toml` and a `home/` tree.
+    #: Keep it in git: then what an agent *is* has a history, and rolling a
+    #: change back is applying an older commit.
+    declared_dir: Path = Path("/srv/fleet/declared")
     uid_min: int = 40000
     uid_max: int = 40999
     #: How long systemd waits before starting `~/agent` again after it exits.

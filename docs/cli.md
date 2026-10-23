@@ -175,6 +175,37 @@ root, so `fleetix restart planner` is the same command either way.
 any shared secret it held are still live; those are revoked where they were
 issued.
 
+## Declaring an agent
+
+What an agent *is* — its loop, its prompt, its skills, its settings — is files,
+and files are ordinary work for anyone in `fleet-ops`. `fleetix apply` converges
+a home to what is declared for it:
+
+```
+/srv/fleet/declared/<name>/
+  principal.toml    description, principal_id, secrets (names), restart_sec
+  home/             copied into /home/<name>/
+```
+
+```bash
+fleetix apply <name> --plan     # what would change
+fleetix apply <name>            # write it, and restart so it takes
+```
+
+It is deliberately **not** a daemon verb. Converging a home needs no privilege,
+and the moment it lived in `fleetixd` that daemon would have to know a pi agent
+wants a `models.json` and a Claude one wants a `CLAUDE.md` — harness knowledge,
+in root, changing every time an assistant does.
+
+Nothing is ever deleted: a declaration says what an agent should have, not
+everything it may have, and the agent writes its own state into the same home.
+`.config/fleet`, `.docket` and `workspaces` are never converged — the first two
+hold credentials that are fleetixd's and the agent's, and declaring them would be
+a way to put a value in git.
+
+Keep the directory in git. Then what an agent is has a history, and rolling a
+change back is applying an older commit.
+
 `state_dir/<name>/last-exit` is written by the principal's unit (`ExecStopPost`)
 each time it stops: systemd's result, the exit code and status, whether the stub
 was still in place, and when. It is world-readable because the operator reading
