@@ -170,7 +170,16 @@ def ensure_ops(config: Config, emit: Emit = _noop) -> None:
     sysops.sudo("install", "-d", "-o", "root", "-g", "root", "-m", "0755", "/run/fleetix")
 
     units = Path(__file__).resolve().parents[2] / "units"
-    binary = shutil.which("fleetixd") or "/usr/local/bin/fleetixd"
+    # A system path first, and only then whatever is on PATH. root runs this, so
+    # a binary anyone else can write is root for them — and running `init` from a
+    # checkout puts that checkout's venv at the front of PATH, which is exactly
+    # when the wrong answer is easiest to pick.
+    binary = next(
+        (str(candidate) for candidate in (Path("/usr/local/bin/fleetixd"),
+                                          Path("/usr/bin/fleetixd"))
+         if candidate.is_file()),
+        shutil.which("fleetixd") or "/usr/local/bin/fleetixd",
+    )
     for unit in ("fleetixd.socket", "fleetixd@.service"):
         source = units / unit
         if not source.is_file():

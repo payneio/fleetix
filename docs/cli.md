@@ -205,8 +205,14 @@ everything it may have, and the agent writes its own state into the same home.
 hold credentials that are fleetixd's and the agent's, and declaring them would be
 a way to put a value in git.
 
-Keep the directory in git. Then what an agent is has a history, and rolling a
-change back is applying an older commit.
+Keep the directory in git — `/srv/fleet/declared` is a repo. Then what an agent
+is has a history, and rolling a change back is applying an older commit. It is
+owned `root:fleet-ops` and shared, so git needs
+`git config --system --add safe.directory /srv/fleet/declared` once, or every
+operator but its owner is refused.
+
+Nothing in it is ever a secret: a declaration names `AGENT_X_KEY` and `fleetixd`
+resolves it, so no value is written there.
 
 `state_dir/<name>/last-exit` is written by the principal's unit (`ExecStopPost`)
 each time it stops: systemd's result, the exit code and status, whether the stub
