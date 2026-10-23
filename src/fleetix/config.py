@@ -47,6 +47,13 @@ class Config:
     #: Keep it in git: then what an agent *is* has a history, and rolling a
     #: change back is applying an older commit.
     declared_dir: Path = Path("/srv/fleet/declared")
+    #: Principals that are *also* operators — an HR agent, typically. Each one can
+    #: read every other principal's home, so being on this list is the decision to
+    #: allow that, taken once and written down. `doctor` fails for any principal in
+    #: the operator group that is not named here, because the way this dies quietly
+    #: is a principal joining the group and nothing else about the fleet looking
+    #: different.
+    ops_principals: list[str] = field(default_factory=list)
     uid_min: int = 40000
     uid_max: int = 40999
     #: How long systemd waits before starting `~/agent` again after it exits.
@@ -55,6 +62,12 @@ class Config:
     #: the schedule raises it.
     restart_sec: int = 10
     secret_command: str = "wildpc secret get {name}"
+    #: Which secrets `fleetixd` will resolve into a principal's credential file.
+    #: Naming a secret is most of the authority here: a caller who can furnish an
+    #: agent can also make it print its own credentials, so "names, not values"
+    #: stops casual handling rather than a determined operator. This is the fence
+    #: that actually bounds it — keep it to secrets minted for agents.
+    secret_pattern: str = "AGENT_*"
     #: Where the config was read from, in the order applied. Reported by `doctor`.
     sources: list[Path] = field(default_factory=list)
 

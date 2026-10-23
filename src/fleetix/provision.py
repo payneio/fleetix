@@ -336,6 +336,11 @@ def write_home(
     # mkdir the first time it is given work and not one moment earlier.
     sysops.sudo("install", "-d", "-o", name, "-g", group, "-m", "0755",
                 str(home / ".config"))
+    # The home's default ACL does not carry here: a directory created with an
+    # explicit mode has its ACL mask capped by that mode's group bits, so 0755
+    # gives the operator group r-x and no write. An operator has to be able to
+    # put a runtime's config under ~/.config, so grant it directly.
+    sysops.grant_acl(home / ".config", config.ops_group)
     sysops.sudo("install", "-d", "-o", name, "-g", group, "-m", "0700",
                 str(home / ".config/fleet"))
     sysops.write_privileged(
@@ -392,6 +397,8 @@ def rewrite_home(config: Config, name: str, emit: Emit = _noop) -> None:
     sysops.sudo("chgrp", own, str(home))
     sysops.sudo("chmod", "2770", str(home))
     sysops.grant_acl(home, config.ops_group)
+    if (home / ".config").is_dir():
+        sysops.grant_acl(home / ".config", config.ops_group)
     emit(f"{name}: home 2770 {name}:{own}, {config.ops_group} by ACL")
 
 

@@ -97,13 +97,18 @@ def _ops_group(config: Config, registry: Registry) -> list[Check]:
                       f"no {config.ops_group} group — every operation needs sudo")]
     members = set(sysops.group_members(config.ops_group))
     principals = {p.name for p in registry.principals(include_retired=False)}
-    both = sorted(members & principals)
-    return [Check("operators", FAIL,
-                  f"{', '.join(both)} are principals *and* in {config.ops_group} — "
-                  "each can read every other principal's home")
-            if both else
-            Check("operators", OK,
-                  f"{config.ops_group}: {len(members)} member(s), no principal among them")]
+    allowed = set(config.ops_principals)
+    unexpected = sorted((members & principals) - allowed)
+    declared = sorted(members & principals & allowed)
+    if unexpected:
+        return [Check("operators", FAIL,
+                      f"{', '.join(unexpected)} are principals in {config.ops_group} "
+                      "and not in ops_principals — each can read every other "
+                      "principal's home")]
+    detail = f"{config.ops_group}: {len(members)} member(s)"
+    detail += (f"; {', '.join(declared)} declared as operator principal(s)"
+               if declared else ", no principal among them")
+    return [Check("operators", OK, detail)]
 
 
 def _fleetixd(config: Config) -> list[Check]:

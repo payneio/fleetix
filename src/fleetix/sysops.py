@@ -155,15 +155,33 @@ def grant_acl(path: Path, group: str, perms: str = "rwx") -> None:
 
 
 def acl_groups(path: Path) -> dict[str, str]:
-    """Named-group entries on a path's access ACL: group -> permissions."""
-    result = run("getfacl", "-cE", str(path))
-    out: dict[str, str] = {}
+    """Named-group entries on a path, as *effective* permissions.
+
+    The entry alone does not say what a group can do: the ACL mask caps every
+    named entry, and a directory created with an explicit mode takes its mask
+    from that mode's group bits. So `~/.docket`, made 0700 inside a home whose
+    default ACL grants the operator group rwx, carries the entry and grants
+    nothing. Reporting the entry would call that a leak; reporting the
+    intersection says what is true.
+    """
+    result = run("getfacl", "-c", str(path))
+    named: dict[str, str] = {}
+    mask: str | None = None
     for line in result.out.splitlines():
-        if line.startswith("group:") and line.count(":") >= 2:
+        line = line.split("\t")[0].strip()
+        if line.startswith("mask::"):
+            mask = line.split(":", 2)[2]
+        elif line.startswith("group:") and line.count(":") >= 2:
             _, group, perms = line.split(":", 2)
             if group:
-                out[group] = perms
-    return out
+                named[group] = perms
+    if mask is None:
+        return named
+    return {
+        group: effective
+        for group, perms in named.items()
+        if (effective := "".join(c for c in perms if c in mask))
+    }
 
 
 # ---------------------------------------------------------------- files

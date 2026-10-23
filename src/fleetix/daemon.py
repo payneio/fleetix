@@ -34,6 +34,7 @@ import socket
 import struct
 import sys
 import uuid
+from fnmatch import fnmatch
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,7 +81,7 @@ def _name(request: dict) -> str:
     return name
 
 
-def _secrets(request: dict) -> list[tuple[str, str]]:
+def _secrets(request: dict, config: Config | None = None) -> list[tuple[str, str]]:
     specs = request.get("secrets") or []
     if not isinstance(specs, list) or len(specs) > 32:
         raise Refused("invalid secrets")
@@ -91,7 +92,15 @@ def _secrets(request: dict) -> list[tuple[str, str]]:
             # a credential travelling through a socket that promises never to
             # carry one.
             raise Refused(f"invalid secret spec: names only, got {spec!r}")
-        out.append(parse_secret(spec))
+        variable, secret = parse_secret(spec)
+        if config is not None and not fnmatch(secret, config.secret_pattern):
+            # Otherwise "may furnish an agent" quietly means "may read any secret
+            # on the box", because an agent can be told to print its own.
+            raise Refused(
+                f"{secret} does not match {config.secret_pattern} — fleetixd only "
+                "resolves secrets minted for agents"
+            )
+        out.append((variable, secret))
     return out
 
 
@@ -164,7 +173,7 @@ def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
     if verb == "provision":
         worker = provision.Provisioner(
             config=config, registry=registry, name=name,
-            secrets=_secrets(request),
+            secrets=_secrets(request, config),
             principal_id=_principal_id(request),
             description=_description(request),
             notes=None,
@@ -178,7 +187,7 @@ def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
         person = registry.get(name)
         if person is None:
             raise Refused(f"no such principal: {name}")
-        pairs = _secrets(request)
+        pairs = _secrets(request, config)
         values = {var: config.secret(secret) for var, secret in pairs}
         home = provision.home_of(name)
         sysops.write_privileged(
@@ -234,6 +243,15 @@ def serve_one(sock: socket.socket) -> int:
         reply = {"ok": False, "error": str(exc)}
         print(f"uid={caller.uid} {request.get('verb')} {request.get('name')} "
               f"failed: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        # Anything unexpected still gets an answer. Without this the connection
+        # closes silently and the caller sees "closed without replying", which
+        # says nothing about what went wrong and sends them to the journal to
+        # find out — for a fault that is usually theirs to fix, like a
+        # secret_command that is not on this daemon's deliberately fixed PATH.
+        reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        print(f"uid={caller.uid} {request.get('verb')} {request.get('name')} "
+              f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
     sock.sendall((json.dumps(reply) + "\n").encode("utf-8"))
     return 0 if reply.get("ok") else 1
 
