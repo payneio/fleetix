@@ -144,3 +144,36 @@ def test_description_round_trips_and_is_optional(blank):
     assert Registry.load(blank.path).get("quiet").description is None
     # An absent description writes no key, so a hand-maintained file stays clean.
     assert "description:" not in blank.path.read_text().split("quiet")[1]
+
+
+def test_a_rename_keeps_the_uid_and_the_row(blank):
+    """The uid is bound to the identity, not the label. Renaming must not spend a
+    new one: `journalctl _UID=` has to keep meaning the same actor, and retiring
+    and re-provisioning would split one actor across two numbers — the exact
+    mis-attribution docs/uid-policy.md exists to prevent."""
+    uid = blank.allocate("planner", principal_id="abc", description="plans things")
+    renamed = blank.rename("planner", "life-planner")
+    assert renamed.uid == uid
+    assert renamed.principal_id == "abc"
+    assert renamed.description == "plans things"
+    assert blank.get("planner") is None
+    assert Registry.load(blank.path).get("life-planner").uid == uid
+    # and the uid was not handed out again
+    assert blank.next_uid == uid + 1
+
+
+def test_a_name_is_not_reused_either(blank):
+    """A retired row still owns its uid in the journal; two rows answering to one
+    name makes that unreadable."""
+    blank.allocate("planner")
+    blank.retire("planner")
+    blank.allocate("coder")
+    with pytest.raises(PolicyError, match="not reused"):
+        blank.rename("coder", "planner")
+
+
+def test_renaming_onto_a_live_name_is_refused(blank):
+    blank.allocate("planner")
+    blank.allocate("coder")
+    with pytest.raises(PolicyError):
+        blank.rename("coder", "planner")

@@ -547,6 +547,32 @@ def describe(
     console.print(f"{person.name}: {description}")
 
 
+@app.command()
+def rename(name: str, to: str) -> None:
+    """Rename a principal. Its uid does not move.
+
+    Same identity, same uid, same row — only the label changes, so
+    `journalctl _UID=` stays continuous and still means the same actor.
+    Retiring and re-provisioning would split one actor across two numbers,
+    which is what the uid policy exists to prevent.
+
+    The agent is stopped for it: a home cannot be moved out from under a
+    running process.
+    """
+    config = _config()
+    registry = _registry(config)
+    person = _principal_or_exit(registry, name)
+
+    def direct() -> dict:
+        renamed = provision.rename(config, registry, person.name, to, emit=_say)
+        return {"ok": True, "uid": renamed.uid}
+
+    reply = _privileged({"verb": "rename", "name": person.name, "to": to}, direct)
+    console.print(f"\n[green]{name} is now {to}, still uid {reply.get('uid')}.[/green]")
+    console.print("[dim]Its declaration, and anything naming /home/" + name +
+                  ", are yours to update.[/dim]")
+
+
 @app.command("rewrite-home")
 def rewrite_home(
     names: list[str] = typer.Argument(None, help="principals; every active one if none"),

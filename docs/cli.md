@@ -70,6 +70,7 @@ absence of an agent as a broken one is not useful.
 | `fleetix restart <name>` | start `~/agent` again — after installing one, or to pick up an edit |
 | `fleetix pause` / `resume <name>` | off and on, across reboots; account and credential untouched |
 | `fleetix edit <name>` | `$EDITOR` on its `~/agent`, as that principal |
+| `fleetix rename <old> <new>` | change the label; **the uid does not move** |
 | `fleetix rewrite-unit [<name>...]` | today's unit over an old one (all active principals if none named), keeping its `RestartSec`; reloads without restarting the agent |
 
 `--secret` is `NAME=SECRET`: the variable the agent reads, and the secret it is
@@ -222,6 +223,16 @@ operator but its owner is refused.
 
 Nothing in it is ever a secret: a declaration names `AGENT_X_KEY` and `fleetixd`
 resolves it, so no value is written there.
+
+A **rename** is not a new principal. Same identity, same uid, same row — only
+the label changes, so `journalctl _UID=` stays continuous and still means the
+same actor. Retiring and re-provisioning would split one actor across two
+numbers, which is the mis-attribution `docs/uid-policy.md` exists to prevent.
+Names are not reused either, retired or not, for the same reason.
+
+The agent is stopped for it: `usermod` refuses while anything runs as that user,
+and a home cannot be moved out from under a running process. What the rename does
+*not* touch is the declaration, or anything else naming the old home path.
 
 `state_dir/<name>/last-exit` is written by the principal's unit (`ExecStopPost`)
 each time it stops: systemd's result, the exit code and status, whether the stub

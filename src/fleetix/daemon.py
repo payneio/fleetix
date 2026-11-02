@@ -93,12 +93,15 @@ def _secrets(request: dict, config: Config | None = None) -> list[tuple[str, str
             # carry one.
             raise Refused(f"invalid secret spec: names only, got {spec!r}")
         variable, secret = parse_secret(spec)
-        if config is not None and not fnmatch(secret, config.secret_pattern):
+        if config is not None and not any(
+            fnmatch(secret, allowed) for allowed in config.secret_allow
+        ):
             # Otherwise "may furnish an agent" quietly means "may read any secret
             # on the box", because an agent can be told to print its own.
             raise Refused(
-                f"{secret} does not match {config.secret_pattern} — fleetixd only "
-                "resolves secrets minted for agents"
+                f"{secret} matches none of {', '.join(config.secret_allow)} — "
+                "fleetixd resolves secrets minted for agents, and any shared one "
+                "an agent may hold has to be named in secret_allow first"
             )
         out.append((variable, secret))
     return out
@@ -151,7 +154,7 @@ def _unit(name: str, verb: str, now: bool = False) -> dict[str, Any]:
 def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
     verb = request.get("verb")
     if verb not in ("provision", "secrets", "pause", "resume", "restart", "retire",
-                    "doctor", "describe"):
+                    "doctor", "describe", "rename"):
         raise Refused("unknown verb")
 
     if verb == "doctor":
@@ -203,6 +206,13 @@ def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
             raise Refused(f"no such principal: {name}")
         registry.update(name, description=_description(request))
         return {"ok": True, "name": name, "description": _description(request)}
+
+    if verb == "rename":
+        to = request.get("to")
+        if not isinstance(to, str) or not NAME.match(to):
+            raise Refused("invalid new name")
+        renamed = provision.rename(config, registry, name, to, emit=said.append)
+        return {"ok": True, "name": to, "was": name, "uid": renamed.uid, "said": said}
 
     if verb == "retire":
         retired = provision.retire(

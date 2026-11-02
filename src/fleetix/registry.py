@@ -231,6 +231,32 @@ class Registry:
         assert person is not None
         return person
 
+    def rename(self, name: str, new: str) -> Principal:
+        """Change a principal's label. The uid does not move.
+
+        A rename is not a new principal: same identity, same uid, same row. That
+        is the whole point — `journalctl _UID=` stays continuous and still means
+        the same actor, where retiring and re-provisioning would split one actor
+        across two numbers and break exactly the provenance the uid policy
+        exists to protect. Homes are disposable; the identifier is not.
+        """
+        row = self._row(name)
+        if row is None:
+            raise PolicyError(f"{name} is not in the registry")
+        # Retired rows count. A retired name still owns its uid in the journal,
+        # and two rows answering to one name makes that unreadable — so names are
+        # not reused any more than uids are.
+        if self._row(new) is not None:
+            raise PolicyError(
+                f"{new} is already in the registry — a name is not reused, "
+                "retired or not"
+            )
+        row["name"] = new
+        self.save()
+        person = self.get(new)
+        assert person is not None
+        return person
+
     def update(self, name: str, **values) -> None:
         """Amend a row's descriptive fields. `uid` is not one of them."""
         row = self._row(name)

@@ -85,6 +85,12 @@ Restart=always
 RestartSec={restart_sec}
 RestartPreventExitStatus={no_restart}
 NoNewPrivileges=true
+# Group-writable by default. In its own home the group is the principal's own, so
+# this exposes nothing; in shared space — a declaration it writes under
+# /srv/fleet/declared — the group is the operators', and without this an agent
+# produces work its operator can read and cannot edit. Credential files are
+# written with an explicit mode and are unaffected.
+UMask=0002
 # Why it stopped, where the operator can read it without sudo. The kernel says
 # whether anything runs; only systemd knows whether the last exit was a failure
 # or the stub saying nothing is installed, and asking systemd means asking this
@@ -389,6 +395,51 @@ def write_unit(config: Config, name: str, home: Path, restart_sec: int) -> None:
 
 
 _RESTART_SEC = re.compile(r"^RestartSec=(\d+)\s*$", re.MULTILINE)
+
+
+def rename(config: Config, registry: Registry, name: str, new: str,
+           emit: Emit = _noop) -> Principal:
+    """Rename a principal, keeping its uid.
+
+    The account, the home, the group and the registry row all carry the label;
+    the uid, the identity and everything the journal recorded do not move. The
+    agent has to be stopped for it — `usermod` refuses while anything runs as
+    that user, and a home cannot be moved out from under a running process.
+    """
+    person = registry.get(name)
+    if person is None:
+        raise sysops.Denied(f"no such principal: {name}")
+    if sysops.uid_of(new) is not None:
+        raise sysops.Denied(f"{new} already exists on this machine")
+
+    sysops.as_user(name, "systemctl", "--user", "stop", UNIT)
+    # The user manager holds the home open; usermod fails while it runs.
+    sysops.sudo("loginctl", "terminate-user", name, check=False)
+    sysops.await_no_processes(name)
+
+    sysops.sudo("usermod", "-l", new, "-d", f"/home/{new}", "-m", name)
+    sysops.sudo("groupmod", "-n", own_group(new), own_group(name), check=False)
+    old_state = config.state_dir / name
+    if old_state.is_dir():
+        sysops.sudo("mv", str(old_state), str(config.state_dir / new), check=False)
+    sysops.sudo("loginctl", "enable-linger", new)
+
+    renamed = registry.rename(name, new)
+    write_unit(config, new, home_of(new), person_restart_sec(config, name, new))
+    rewrite_home(config, new, emit)
+    enable_unit(new, emit)
+    emit(f"{name} -> {new}; uid {renamed.uid} did not move, and neither did its history")
+    return renamed
+
+
+def person_restart_sec(config: Config, old: str, new: str) -> int:
+    """The RestartSec the old unit carried, so a rename does not quietly reset it."""
+    existing = sysops.read_privileged(home_of(new) / f".config/systemd/user/{UNIT}")
+    if existing:
+        found = _RESTART_SEC.search(existing)
+        if found:
+            return int(found.group(1))
+    return config.restart_sec
 
 
 def rewrite_home(config: Config, name: str, emit: Emit = _noop) -> None:
