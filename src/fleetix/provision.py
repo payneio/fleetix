@@ -354,7 +354,11 @@ def write_home(
     # `install -d` makes missing parents as root; without this the principal
     # cannot create anything of its own under ~/.config, and its runtime dies at
     # mkdir the first time it is given work and not one moment earlier.
-    sysops.sudo("install", "-d", "-o", name, "-g", group, "-m", "0755",
+    own = own_group(name)
+    # 2755 and the principal's own group: anything an operator later writes under
+    # ~/.config inherits a group the principal is in, which is the whole mechanism
+    # that lets it use what it was given without anyone being able to chown.
+    sysops.sudo("install", "-d", "-o", name, "-g", own, "-m", "2755",
                 str(home / ".config"))
     # The home's default ACL does not carry here: a directory created with an
     # explicit mode has its ACL mask capped by that mode's group bits, so 0755
@@ -384,8 +388,8 @@ def write_unit(config: Config, name: str, home: Path, restart_sec: int) -> None:
     # directory, systemd reported `fleet-agent.service does not exist`, and the
     # account lingered without ever running. The same trap `.config` already
     # guards against, one level deeper.
-    for directory, mode in ((".config/systemd", "0755"), (".config/systemd/user", "0700")):
-        sysops.sudo("install", "-d", "-o", name, "-g", config.group, "-m", mode,
+    for directory, mode in ((".config/systemd", "2755"), (".config/systemd/user", "2700")):
+        sysops.sudo("install", "-d", "-o", name, "-g", own_group(name), "-m", mode,
                     str(home / directory))
     sysops.write_privileged(
         home / f".config/systemd/user/{UNIT}",
@@ -472,6 +476,14 @@ def rewrite_home(config: Config, name: str, emit: Emit = _noop) -> None:
         if any(directory == s or s in directory.parents for s in skipped):
             continue
         sysops.grant_acl(directory, config.ops_group)
+        # Set-gid on *every* directory, not just the home. A file takes the
+        # creating process's primary group unless the directory says otherwise —
+        # so an operator writing into ~/.config/agent produced a file grouped to
+        # the operators, which the principal is not in and could not read. It
+        # failed at `source ~/.config/agent/env`, which is the first line of its
+        # own loop.
+        sysops.sudo("chgrp", own, str(directory), check=False)
+        sysops.sudo("chmod", "g+s", str(directory), check=False)
         granted += 1
     emit(f"{name}: home 2770 {name}:{own}, {config.ops_group} by ACL "
          f"on {granted} director{'y' if granted == 1 else 'ies'}")
