@@ -91,3 +91,9 @@ def test_nothing_is_ever_deleted(tmp_path, monkeypatch):
                         lambda p, max_bytes=4096: p.read_text() if p.is_file() else None)
     declare.converge(spec, home, declare.diff(spec, home))
     assert (home / "notes-it-wrote").exists()
+
+
+def test_declared_files_skips_what_is_never_converged(tmp_path):
+    spec = _spec(tmp_path, {"agent": "x", ".config/agent/env": "A=1\n",
+                            ".config/fleet/env": "SECRET=no\n", ".docket/credential": "no"})
+    assert [str(p) for p in declare.declared_files(spec)] == [".config/agent/env", "agent"]

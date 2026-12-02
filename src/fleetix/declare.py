@@ -99,22 +99,24 @@ def diff(spec: Spec, home: Path) -> list[Change]:
     an explicit act, not a side effect of tidying a file.
     """
     changes: list[Change] = []
-    source = spec.home
-    if not source.is_dir():
-        return changes
-    for path in sorted(source.rglob("*")):
-        if path.is_dir():
-            continue
-        relative = path.relative_to(source)
-        if _reserved(relative):
-            continue
+    for relative in declared_files(spec):
         target = home / relative
         existing = sysops.read_privileged(target, max_bytes=1 << 20)
         if existing is None:
             changes.append(Change(str(relative), "create"))
-        elif existing != path.read_text():
+        elif existing != (spec.home / relative).read_text():
             changes.append(Change(str(relative), "replace"))
     return changes
+
+
+def declared_files(spec: Spec) -> list[Path]:
+    """Every file a declaration puts into a home, relative to it, reserved paths
+    excluded — what an apply writes, and so what an operator owns in there."""
+    source = spec.home
+    if not source.is_dir():
+        return []
+    return [path.relative_to(source) for path in sorted(source.rglob("*"))
+            if not path.is_dir() and not _reserved(path.relative_to(source))]
 
 
 def converge(spec: Spec, home: Path, changes: list[Change]) -> None:

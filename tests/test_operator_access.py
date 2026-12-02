@@ -123,3 +123,38 @@ def test_a_missing_operator_group_warns_rather_than_fails(monkeypatch):
     monkeypatch.setattr(sysops, "group_exists", lambda g: False)
     checks = doctor._ops_group(Config(), _Reg([]))
     assert checks[0].state == doctor.WARN
+
+
+def _declared(tmp_path, files):
+    root = tmp_path / "sentry"
+    (root / "home").mkdir(parents=True)
+    (root / "principal.toml").write_text('description = "Watches CI"\n')
+    for path in files:
+        target = root / "home" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x\n")
+    return Config(declared_dir=tmp_path)
+
+
+def test_a_declared_file_the_principal_cannot_read_fails(tmp_path, monkeypatch):
+    """lead-engineer's env file kept the operator group from before set-gid, and
+    an apply never rewrote it because its content already matched."""
+    config = _declared(tmp_path, ["agent", ".config/agent/env"])
+    monkeypatch.setattr(sysops, "stat_privileged", lambda p: ("660", "payne", "fleet-ops"))
+    monkeypatch.setattr(sysops, "is_readable_by",
+                        lambda name, path: not path.endswith(".config/agent/env"))
+    check = doctor._declared_readable(config, "sentry", Path("/home/sentry"))
+    assert check.state == doctor.FAIL
+    assert ".config/agent/env" in check.detail and "agent," not in check.detail
+
+
+def test_a_declared_file_not_yet_applied_is_not_this_checks_business(tmp_path, monkeypatch):
+    config = _declared(tmp_path, ["agent"])
+    monkeypatch.setattr(sysops, "stat_privileged", lambda p: None)
+    monkeypatch.setattr(sysops, "is_readable_by", lambda name, path: False)
+    assert doctor._declared_readable(config, "sentry", Path("/home/sentry")).state == doctor.OK
+
+
+def test_an_undeclared_principal_is_skipped(tmp_path):
+    assert doctor._declared_readable(Config(declared_dir=tmp_path), "sentry",
+                                     Path("/home/sentry")) is None

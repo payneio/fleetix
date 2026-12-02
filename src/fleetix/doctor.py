@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from fleetix import fleet, sysops
+from fleetix import declare, fleet, sysops
 from fleetix.config import Config
 from fleetix import provision
 from fleetix.provision import (
@@ -324,6 +324,10 @@ def _principal(status: fleet.Status, config: Config) -> list[Check]:
     else:
         checks.append(Check(f"{name}: own config", OK, "can create its own runtime state"))
 
+    declared = _declared_readable(config, name, home)
+    if declared is not None:
+        checks.append(declared)
+
     # The registry records which credentials a principal was given. The env file
     # is what it actually holds. They drift, and the registry is what anyone
     # reads to answer "what can this agent reach".
@@ -403,6 +407,38 @@ def _principal(status: fleet.Status, config: Config) -> list[Check]:
         ))
 
     return checks
+
+
+def _declared_readable(config: Config, name: str, home: Path) -> Check | None:
+    """Whether a principal can read what its declaration put in its home.
+
+    Those files are the operator's, reachable by the principal only through its
+    own group, which set-gid on the directory supplies — but only to a file
+    created after the set-gid was. An apply rewrites a file only when its
+    content differs, so one written before then keeps its old group for good.
+    lead-engineer's `.config/agent/env` sat as `fleet-ops` for a month, and its
+    loop said "Permission denied" every start and ran without its settings.
+    """
+    try:
+        spec = declare.load(config, name)
+    except FileNotFoundError:
+        return None
+    unreadable = []
+    for relative in declare.declared_files(spec):
+        target = home / relative
+        if sysops.stat_privileged(target) is None:
+            continue        # missing is an apply's job, and `apply --plan` says so
+        if not sysops.is_readable_by(name, str(target)):
+            unreadable.append(str(relative))
+    if unreadable:
+        return Check(
+            f"{name}: declared files", FAIL,
+            f"{name} cannot read {', '.join(unreadable)} — usually a group other "
+            f"than {provision.own_group(name)}, from before the home was set-gid. "
+            "Recreate the file in place (copy beside it, rename over) so it "
+            "inherits the group",
+        )
+    return Check(f"{name}: declared files", OK, "can read everything declared for it")
 
 
 def run(config: Config, registry: Registry) -> list[Check]:
