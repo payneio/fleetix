@@ -178,7 +178,7 @@ logged with it.
 has for an unchanged version number and the edit silently does not land:
 
 ```bash
-sudo uv tool install --force --no-cache --from /data/repos/fleetix fleetix
+sudo "$(command -v uv)" tool install --force --no-cache --from /data/repos/fleetix fleetix   # sudo's PATH has no uv
 sudo install -o root -g root -m 0755 /root/.local/bin/fleetixd /usr/local/bin/fleetixd
 ``` The CLI routes through the socket whenever it is not already
 root, so `fleetix restart planner` is the same command either way.

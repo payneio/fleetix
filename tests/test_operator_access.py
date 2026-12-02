@@ -158,3 +158,15 @@ def test_a_declared_file_not_yet_applied_is_not_this_checks_business(tmp_path, m
 def test_an_undeclared_principal_is_skipped(tmp_path):
     assert doctor._declared_readable(Config(declared_dir=tmp_path), "sentry",
                                      Path("/home/sentry")) is None
+
+
+def test_access_asks_the_shell_not_coreutils(monkeypatch):
+    """uutils' /usr/bin/test ignores supplementary groups and ACLs, which is the
+    only way a principal reaches what an operator writes into its home."""
+    seen = []
+    monkeypatch.setattr(sysops, "run",
+                        lambda *a, **k: seen.append(a) or sysops.Result(0, "", ""))
+    assert sysops.is_readable_by("sentry", "/home/sentry/agent")
+    argv = seen[0]
+    assert argv[:4] == ("sudo", "-u", "sentry", "/bin/sh")
+    assert "test" not in argv[:4] and argv[-1] == "/home/sentry/agent"

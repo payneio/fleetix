@@ -275,13 +275,28 @@ def credential_names(name: str) -> list[str]:
     return [line.strip() for line in result.out.splitlines() if line.strip()]
 
 
+#: The shell's own `test`, not /usr/bin/test. On this box that is uutils
+#: coreutils, whose -r/-w read the mode bits against the owner and the primary
+#: group only — no supplementary groups, no ACLs. A principal reaches what an
+#: operator writes *only* through its supplementary own group, so every such file
+#: read as unreadable; worse, the isolation check, which asks the same question
+#: hoping for "no", could be told "no" when the answer was yes. The builtin asks
+#: the kernel (faccessat), which knows.
+_ACCESS = 'test -{0} "$1"'
+
+
+def _access(name: str, flag: str, path: str) -> bool:
+    return sudo("-u", name, "/bin/sh", "-c", _ACCESS.format(flag), "sh", path,
+                check=False).ok
+
+
 def is_writable_by(name: str, path: str) -> bool:
-    return sudo("-u", name, "test", "-w", path, check=False).ok
+    return _access(name, "w", path)
 
 
 def is_readable_by(name: str, path: str) -> bool:
     """Whether a principal can read a path. The isolation check, run any day."""
-    return sudo("-u", name, "test", "-r", path, check=False).ok
+    return _access(name, "r", path)
 
 
 # ---------------------------------------------------------------- systemd
