@@ -248,8 +248,10 @@ def read_privileged(path: Path, max_bytes: int = 4096) -> str | None:
     """Read a file inside a 0700 home. Returns None when even sudo will not."""
     if os.access(path, os.R_OK):
         return path.read_text()[:max_bytes]
-    result = sudo("cat", str(path), check=False)
-    return result.out[:max_bytes] if result.ok else None
+    # Not `sudo()`: its output is stripped, and a file read without its trailing
+    # newline never equals its declaration -- every apply then "replaced" it.
+    proc = subprocess.run(["sudo", "cat", str(path)], capture_output=True, text=True)
+    return proc.stdout[:max_bytes] if proc.returncode == 0 else None
 
 
 def stat_privileged(path: Path) -> tuple[str, str, str] | None:

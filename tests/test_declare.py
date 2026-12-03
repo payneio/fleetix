@@ -108,6 +108,19 @@ def test_same_bytes_without_the_execute_bit_is_a_change(tmp_path, monkeypatch):
     assert declare.diff(spec, home) == []
 
 
+def test_a_privileged_read_keeps_the_trailing_newline(tmp_path, monkeypatch):
+    """A file only sudo can read must compare equal to an identical declaration;
+    a stripped read made every apply replace it and restart the agent."""
+    import subprocess
+
+    f = tmp_path / "agent"
+    f.write_text("#!/bin/sh\nloop\n")
+    monkeypatch.setattr(sysops.os, "access", lambda p, mode: False)
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(
+        args, 0, stdout=f.read_text(), stderr=""))
+    assert sysops.read_privileged(f, max_bytes=1 << 20) == "#!/bin/sh\nloop\n"
+
+
 def test_nothing_is_ever_deleted(tmp_path, monkeypatch):
     """The agent writes its own state into the same home; an apply that removed
     what it did not mention would eat that."""
