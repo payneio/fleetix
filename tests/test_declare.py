@@ -80,6 +80,34 @@ def test_converge_makes_the_loop_executable(tmp_path, monkeypatch):
     assert (home / "agent").read_text() == "#!/bin/sh\n"
 
 
+def test_a_declared_executable_stays_executable(tmp_path, monkeypatch):
+    """A harness or tool declared under ~/.local/bin is useless written 0660."""
+    spec = _spec(tmp_path, {".local/bin/tool": "#!/bin/sh\n", "notes.md": "x\n"})
+    (spec.home / ".local/bin/tool").chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(sysops, "read_privileged", lambda p, max_bytes=4096: None)
+    declare.converge(spec, home, declare.diff(spec, home))
+    assert (home / ".local/bin/tool").stat().st_mode & 0o777 == declare.EXEC_MODE
+    assert (home / "notes.md").stat().st_mode & 0o777 == declare.FILE_MODE
+
+
+def test_same_bytes_without_the_execute_bit_is_a_change(tmp_path, monkeypatch):
+    spec = _spec(tmp_path, {"bin/tool": "#!/bin/sh\n"})
+    (spec.home / "bin/tool").chmod(0o755)
+    home = tmp_path / "home"
+    (home / "bin").mkdir(parents=True)
+    (home / "bin/tool").write_text("#!/bin/sh\n")
+    (home / "bin/tool").chmod(0o644)
+    monkeypatch.setattr(sysops, "read_privileged",
+                        lambda p, max_bytes=4096: p.read_text() if p.is_file() else None)
+    monkeypatch.setattr(sysops, "stat_privileged",
+                        lambda p: (oct(p.stat().st_mode & 0o777)[2:], "x", "x") if p.exists() else None)
+    assert declare.diff(spec, home) == [Change("bin/tool", "replace")]
+    (home / "bin/tool").chmod(0o755)
+    assert declare.diff(spec, home) == []
+
+
 def test_nothing_is_ever_deleted(tmp_path, monkeypatch):
     """The agent writes its own state into the same home; an apply that removed
     what it did not mention would eat that."""

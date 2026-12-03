@@ -36,6 +36,9 @@ from fleetix.config import Config
 #: a chown — the one thing no group membership can grant.
 AGENT_MODE = 0o770
 FILE_MODE = 0o660
+#: Any other file declared executable keeps that: a harness or a tool put on
+#: `~/.local/bin` is no use to the principal written 0660.
+EXEC_MODE = AGENT_MODE
 DIR_MODE = 0o770
 
 #: Never converged, whatever a declaration says. The first two are fleetix's and
@@ -90,6 +93,16 @@ def _reserved(relative: Path) -> bool:
     return any(str(relative) == r or str(relative).startswith(r + "/") for r in RESERVED)
 
 
+def _executable(spec: Spec, relative: Path) -> bool:
+    return str(relative) == "agent" or bool((spec.home / relative).stat().st_mode & 0o111)
+
+
+def mode_for(spec: Spec, relative: Path) -> int:
+    if str(relative) == "agent":
+        return AGENT_MODE
+    return EXEC_MODE if _executable(spec, relative) else FILE_MODE
+
+
 def diff(spec: Spec, home: Path) -> list[Change]:
     """What converging would do. Files only — nothing is ever deleted.
 
@@ -106,7 +119,15 @@ def diff(spec: Spec, home: Path) -> list[Change]:
             changes.append(Change(str(relative), "create"))
         elif existing != (spec.home / relative).read_text():
             changes.append(Change(str(relative), "replace"))
+        elif _executable(spec, relative) and not _is_executable(target):
+            # Same bytes, but the principal cannot run them.
+            changes.append(Change(str(relative), "replace"))
     return changes
+
+
+def _is_executable(target: Path) -> bool:
+    stat = sysops.stat_privileged(target)
+    return stat is not None and bool(int(stat[0], 8) & 0o111)
 
 
 def declared_files(spec: Spec) -> list[Path]:
@@ -136,7 +157,7 @@ def converge(spec: Spec, home: Path, changes: list[Change]) -> None:
         # also atomic, so an agent reading its own loop never sees half of one.
         scratch = target.with_name(f".{target.name}.fleetix")
         shutil.copyfile(source, scratch)
-        scratch.chmod(AGENT_MODE if change.path == "agent" else FILE_MODE)
+        scratch.chmod(mode_for(spec, Path(change.path)))
         scratch.replace(target)
 
 
