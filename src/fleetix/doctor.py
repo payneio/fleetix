@@ -11,10 +11,12 @@ A check reports what is; it never repairs. Repair is a decision.
 
 from __future__ import annotations
 
+import grp
+import pwd
 from dataclasses import dataclass
 from pathlib import Path
 
-from fleetix import declare, fleet, sysops
+from fleetix import declare, fleet, subids, sysops
 from fleetix.config import Config
 from fleetix import provision
 from fleetix.provision import (
@@ -160,7 +162,8 @@ def _fleetixd(config: Config) -> list[Check]:
 def _registry_vs_machine(config: Config, registry: Registry) -> list[Check]:
     checks = []
     accounts = sysops.accounts_in_range(config.uid_min, config.uid_max)
-    rows = {person.uid: person for person in registry.principals()}
+    # A reused uid has several rows; the one that matters is the unpurged one.
+    rows = {person.uid: person for person in registry.principals() if not person.purged}
 
     missing = [
         f"{p.name} ({p.uid})" for p in registry.principals(include_retired=False)
@@ -168,32 +171,74 @@ def _registry_vs_machine(config: Config, registry: Registry) -> list[Check]:
     ]
     checks.append(
         Check("accounts", FAIL, "in the registry but not on the machine: " + ", ".join(missing))
-        if missing else Check("accounts", OK, f"{len(rows)} rows, all active ones present")
+        if missing else Check("accounts", OK, f"{len(rows)} held uids, all active ones present")
     )
 
     stray = [f"{name} ({uid})" for uid, name in accounts.items() if uid not in rows]
     checks.append(
         Check("unregistered accounts", FAIL,
-              "in the fleetix range but not in the registry: " + ", ".join(stray))
+              "in the fleetix range but held by no unpurged row: " + ", ".join(stray))
         if stray else Check("unregistered accounts", OK, "no uid in range is unaccounted for")
     )
 
     mismatched = [
         f"{p.name} is uid {p.uid} in the registry, {accounts[p.uid]!r} in passwd"
-        for p in registry.principals() if p.uid in accounts and accounts[p.uid] != p.name
+        for p in rows.values() if p.uid in accounts and accounts[p.uid] != p.name
     ]
     if mismatched:
         checks.append(Check("uid bindings", FAIL, "; ".join(mismatched)))
 
-    highest = max(rows, default=config.uid_min - 1)
+    highest = max(registry.allocated_uids(), default=config.uid_min - 1)
     checks.append(
         Check("next_uid", FAIL,
-              f"next_uid {registry.next_uid} is not past the highest allocated uid {highest} "
-              "— a uid is about to be reused (docs/uid-policy.md)")
+              f"next_uid {registry.next_uid} is not past the highest allocated uid {highest}")
         if registry.next_uid <= highest
-        else Check("next_uid", OK, f"{registry.next_uid}, past every allocation")
+        else Check("next_uid", OK, f"{registry.next_uid}, past every allocation; "
+                   f"{len(registry.free_uids(config.quarantine_days))} purged uid(s) free")
     )
+    checks += _subids(registry)
+    checks += _orphan_groups(registry)
     return checks
+
+
+def _subids(registry: Registry) -> list[Check]:
+    """Every principal that has an account has a block in both files, and no two
+    blocks in either file overlap — rootless containers map into them."""
+    checks = []
+    for path in (subids.SUBUID, subids.SUBGID):
+        blocks = subids.read(path)
+        owners = {b.owner for b in blocks}
+        lacking = [p.name for p in registry.principals(include_retired=False)
+                   if sysops.uid_of(p.name) is not None and p.name not in owners]
+        overlaps = [f"{a.owner}/{b.owner}" for i, a in enumerate(blocks)
+                    for b in blocks[i + 1:] if a.overlaps(b)]
+        problems = ([f"no block: {', '.join(lacking)}"] if lacking else []) + (
+            [f"overlapping: {', '.join(overlaps)}"] if overlaps else [])
+        checks.append(
+            Check(f"{path.name}", WARN if lacking and not overlaps else FAIL,
+                  "; ".join(problems))
+            if problems else Check(f"{path.name}", OK, f"{len(blocks)} blocks, none overlap")
+        )
+        # A block holding a real account's or group's number: that id can't be
+        # mapped safely in a container, and its files read as the principal's.
+        known = ({e.pw_uid: e.pw_name for e in pwd.getpwall()} if path == subids.SUBUID
+                 else {g.gr_gid: g.gr_name for g in grp.getgrall()})
+        principals = {p.name for p in registry.principals() if not p.purged}
+        shadowed = [f"{b.owner} holds {known[i]} ({i})" for b in blocks
+                    if b.owner in principals for i in known if b.start <= i <= b.end]
+        if shadowed:
+            checks.append(Check(f"{path.name} vs system ids", WARN, "; ".join(shadowed)))
+    return checks
+
+
+def _orphan_groups(registry: Registry) -> list[Check]:
+    """A principal's own group outliving it (a purge removes it)."""
+    live = {provision.own_group(p.name) for p in registry.principals() if not p.purged}
+    orphans = [g for g in sysops.groups_named("p-") if g not in live]
+    return [
+        Check("principal groups", WARN, "no principal for: " + ", ".join(orphans))
+        if orphans else Check("principal groups", OK, "each belongs to a principal")
+    ]
 
 
 def _principal(status: fleet.Status, config: Config) -> list[Check]:

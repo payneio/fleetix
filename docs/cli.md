@@ -65,8 +65,10 @@ absence of an agent as a broken one is not useful.
 
 | command | what |
 |---|---|
-| `fleetix provision <name> --secret NAME=SECRET ... [--principal-id <id>] [--restart-sec N] [--plan]` | a uid, a home, credentials, a unit, an unarmed stub, and the registry row |
-| `fleetix retire <name> [--purge-home]` | stops it and sets `valid_to`. The uid stays |
+| `fleetix provision <name> --secret NAME=SECRET ... [--principal-id <id>] [--restart-sec N] [--scratch] [--plan]` | a uid, a subordinate id block, a home, credentials, a unit, an unarmed stub, and the registry row — written only once the account exists. `--scratch` for a throwaway: retiring it purges it |
+| `fleetix retire <name> [--purge-home]` | stops it and sets `valid_to`. The uid stays held until a purge |
+| `fleetix purge <name> [--delete-leftovers \| --chown-leftovers USER:GROUP]` | removes everything that carries a retired principal's ids (account, home, group, subordinate ids, ACL entries, files in scratch space) and frees its uid after the quarantine. Files it left anywhere else stop it, unchanged, until you say what to do with them. See `uid-policy.md` |
+| `fleetix who <uid> [--at YYYY-MM-DD]` | who has held a uid, and when — how a journal line or a file is attributed once uids are reused |
 | `fleetix restart <name>` | start `~/agent` again — after installing one, or to pick up an edit |
 | `fleetix pause` / `resume <name>` | off and on, across reboots; account and credential untouched |
 | `fleetix edit <name>` | `$EDITOR` on its `~/agent`, as that principal |
@@ -157,8 +159,8 @@ A principal is never a member — `doctor` fails if one is, because that princip
 could then reach every other home through the ACL and nothing else about the
 fleet would look different.
 
-Seven verbs: `provision`, `secrets`, `pause`, `resume`, `restart`, `retire`, and
-`doctor` — which is read-only and returns checks, so the report keeps its rule of
+Verbs: `provision`, `secrets`, `pause`, `resume`, `restart`, `retire`, `purge`,
+`describe`, `rename`, and `doctor` — which is read-only and returns checks, so the report keeps its rule of
 never naming a check it could not make. **None takes a command and none knows
 what a harness is.** Furnishing an agent — prompt,
 skills, tools, installing its runtime — is file work an operator does directly

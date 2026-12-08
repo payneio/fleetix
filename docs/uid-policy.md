@@ -1,22 +1,42 @@
 # uid allocation
 
-**uids are allocated monotonically from 40000–40999 and are never reused.**
+**A uid is held from the day it is allocated until a purge has verified that
+nothing on the machine still carries it. Then, after a quarantine, it can be given
+out again. Rows are never deleted, so who held a uid on any day can always be
+answered.**
 
 ## Why
 
 The audit argument for real accounts rests on `journalctl _UID=`, file ownership,
 and process accounting. All three record a **number**.
 
-If a principal is deleted and its uid is later recycled, every historical journal
-entry and every surviving file silently re-attributes to whoever holds that number
-now. The registry then joins *wrongly* rather than not at all, and wrong
-provenance is worse than absent provenance — it looks like an answer.
+The rule used to be *never reuse a uid*, because a recycled number silently
+re-attributes everything the last holder left: files in shared paths, ACL entries
+granting it access, journal lines. Wrong provenance is worse than none — it looks
+like an answer. But never reusing runs out (the range is 1,000 numbers), and on
+2026-12-08 one hire spent eight of them on test principals in eleven minutes.
 
-`userdel -r` removes the home. It does not remove what the agent wrote to shared
-paths, a git object store, `/tmp` or `/run`. Those keep a numeric owner with no
-passwd entry and are re-adopted on the next allocation.
+So reuse is allowed, on two conditions that answer the reason it was forbidden:
 
-**Homes are disposable. The identifier is not.**
+1. **Nothing carries the number any more.** `fleetix purge` removes the account,
+   home, crontab, the principal's own group, its subordinate id blocks, its
+   fleetix state, and ACL entries naming any of its ids; it rotates the journal so
+   the next holder starts a new file. Then it searches the disks for files owned
+   by its uid, its group or an id in its blocks. Those in scratch space are
+   deleted; anywhere else they stop the purge, unchanged, until the operator says
+   to delete or re-own them (`--delete-leftovers`, `--chown-leftovers`). Only when
+   a re-check finds nothing is the row marked `purged`.
+2. **History stays readable.** The row is kept with `valid_from`, `valid_to` and
+   `purged`, so a journal line or a file is attributed by (uid, date):
+   `fleetix who 40012 --at 2026-12-08`. `fleetix logs` and `show` read the journal
+   from the current holder's `valid_from` only.
+
+A purged uid waits `quarantine_days` (30) before it is handed out, so anyone
+reading fresh history isn't handed a number that just changed hands. A principal
+provisioned with `--scratch` — a throwaway, for trying something — is purged when
+it is retired and its uid is free at once.
+
+**Homes are disposable. The identifier is held until it provably is too.**
 
 ## The range
 
@@ -28,27 +48,35 @@ passwd entry and are re-adopted on the next allocation.
 | 61184–65519 | systemd `DynamicUser` | transient; **no name→uid stability guarantee** |
 
 The fleetix range sits clear of both. Nothing dynamic may ever be allocated into
-it, precisely because `DynamicUser` recycles and this range must not.
+it, precisely because `DynamicUser` recycles without checking anything.
 
 ## The rule
 
-1. Take `next_uid` from the registry.
-2. Increment it. Never decrement it.
-3. On retirement set `valid_to` and **keep the row forever**. Never clear `uid`.
+1. `registry.candidate()` names the uid: the lowest purged uid past quarantine,
+   else `next_uid`. It refuses one any unpurged row holds and one `passwd`
+   already knows (an account can outlive its row).
+2. `useradd` runs. **Only if it succeeds** does `registry.record()` write the row
+   and, if it used `next_uid`, raise it. A failed provision spends nothing.
+   `next_uid` is a high-water mark and is never lowered.
+3. Retiring sets `valid_to`; the uid stays held. Purging sets `purged`.
 
-**The rule is code now, not a request.** It used to be a paragraph asking whoever
-ran the provisioner to bump a number in the same commit, which is the kind of
-instruction that holds until the day it doesn't. `fleetix provision` takes the
-uid itself: `registry.allocate()` refuses a uid any row ever held *and* one
-`passwd` already knows — an account can outlive the row that described it, and
-re-adopting its number is the whole failure — then appends the row and bumps
-`next_uid` in one write. Nothing in the module can clear a uid or lower
-`next_uid`, and `fleetix doctor` re-checks the invariant against `passwd`.
+`fleetix doctor` re-checks it: every account in the range is held by an unpurged
+row, every held row's account exists, and no two unpurged rows share a uid.
 
-The check used to run against docket's own uid→party table as well. Docket has
-no such table since it dropped peer credentials — it knows parties and
-credentials, and nothing about uids — so `passwd` and the registry are now the
-only two things that can disagree about a number.
+## Subordinate ids
+
+Each principal gets a block of 65,536 subordinate uids and gids (`/etc/subuid`,
+`/etc/subgid`) for rootless containers. Fleetix chooses it rather than leaving it
+to `useradd`, whose window in `/etc/login.defs` (100,000–600,100,000) lay mostly
+under incus's root range at 1,000,000 and ran out after 13 principals — and also
+contained system ids (snapd's `snap_daemon` is 584788).
+
+A block is derived from the uid: `subid_base + (uid - uid_min) * subid_count`,
+with `subid_base` 1,001,000,000, just above incus. Two principals can't collide,
+the block comes back with the uid (safe only because the purge searched for every
+id in it), and the 1,000 possible blocks end below 1.07 billion. Principals made
+before this keep the blocks they have; `doctor` warns when one contains a real
+account's or group's number.
 
 ## Where the registry lives
 

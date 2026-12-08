@@ -1,26 +1,31 @@
 """Giving a principal a uid, a home, a credential and a user manager — and taking
-it away again without freeing the uid.
+it away again: retiring stops it and keeps the uid held; purging removes
+everything that carries the uid and frees it.
 
 What provisioning produces is an account that comes up when the machine does and
 runs `~/agent`. It does not produce a working agent: `~/agent` is written once,
 as a stub that says so, and whoever installs an agent replaces it. Fleetix never
 writes that file again.
 
-The uid is not an argument. It comes from `registry.allocate()`, which checks the
-registry and `passwd` and bumps `next_uid` in the same write — so the policy in
-`docs/uid-policy.md` no longer depends on the operator remembering it.
+The uid is not an argument. It comes from `registry.candidate()`, and the row is
+written only once `useradd` has succeeded, so a failed provision spends nothing.
+See `docs/uid-policy.md`.
 """
 
 from __future__ import annotations
 
+import grp
+import pwd
 import re
+import shlex
+import subprocess
 from dataclasses import dataclass, field
 import shutil
 from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from fleetix import sysops
+from fleetix import subids, sysops
 from fleetix.config import Config
 from fleetix.registry import Principal, Registry
 
@@ -233,7 +238,29 @@ class Provisioner:
     restart_sec: int | None = None
     description: str | None = None
     notes: str | None = None
+    #: A throwaway: retiring it purges it, and its uid is free again at once.
+    scratch: bool = False
     emit: Emit = _noop
+
+    def _uid(self) -> int:
+        return self.registry.candidate(
+            uid_min=self.config.uid_min, uid_max=self.config.uid_max,
+            quarantine_days=self.config.quarantine_days,
+        )
+
+    def _block(self, uid: int) -> subids.Block:
+        return subids.block_for(self.config, uid, self.name)
+
+    def _block_problems(self, uid: int) -> list[str]:
+        block = self._block(uid)
+        problems = []
+        for path in (subids.SUBUID, subids.SUBGID):
+            for other in subids.conflicts(block, subids.read(path)):
+                problems.append(
+                    f"subordinate ids {block.start}–{block.end} for uid {uid} overlap "
+                    f"{other.owner}'s {other.start}–{other.end} in {path}"
+                )
+        return problems
 
     @property
     def _restart_sec(self) -> int:
@@ -244,12 +271,17 @@ class Provisioner:
     def check(self) -> list[str]:
         """Everything that can be known before anything is changed.
 
-        Run before a uid is taken. A uid spent on a run that failed at step three
-        is spent forever, and while that is survivable it is not tidy.
+        Run before anything is changed. Nothing is recorded until the account
+        exists, but a refusal here is clearer than one from useradd.
         """
         problems = []
-        if self.registry.get(self.name) is not None:
+        existing = self.registry.get(self.name)
+        if existing is not None and not existing.purged:
             problems.append(f"{self.name} is already in the registry")
+        try:
+            problems += self._block_problems(self._uid())
+        except Exception as exc:  # noqa: BLE001 — a PolicyError, said plainly
+            problems.append(str(exc))
         if sysops.uid_of(self.name) is not None:
             problems.append(f"an account named {self.name} already exists")
         for _, secret in self.secrets:
@@ -261,13 +293,17 @@ class Provisioner:
 
     def describe(self) -> list[str]:
         """What a run would do, in order. `--plan` prints this and stops."""
-        uid = self.registry.next_uid
+        uid = self._uid()
+        block = self._block(uid)
         home = f"/home/{self.name}"
         names = ", ".join(name for name, _ in self.secrets) or "none"
         return [
             f"ensure {self.config.shared_dir} exists (root:{self.config.group} 0755)",
-            f"allocate uid {uid} to {self.name} and bump next_uid to {uid + 1}",
-            f"useradd -u {uid} -g {self.config.group} -m -d {home}",
+            f"useradd -u {uid} -g {self.config.group} -m -d {home}, subordinate ids "
+            f"{block.start}–{block.end}",
+            f"record uid {uid} for {self.name}"
+            + (" (scratch: retiring it purges it)" if self.scratch else "")
+            + " — only once the account exists",
             f"groupadd {own_group(self.name)}; chgrp it {home}; chmod 2770 {home}",
             f"setfacl g:{self.config.ops_group}:rwx (and default) on {home}",
             f"loginctl enable-linger {self.name}",
@@ -291,21 +327,28 @@ class Provisioner:
 
         ensure_shared_dir(cfg, self.emit)
 
-        uid = self.registry.allocate(
-            name,
+        uid = self._uid()
+        problems = self._block_problems(uid)
+        if problems:
+            raise sysops.Denied("; ".join(problems))
+        block = self._block(uid)
+        # No colon in the comment: useradd rejects it. Nothing is recorded until
+        # this succeeds: a failed useradd used to spend a uid for good.
+        sysops.sudo("useradd", "-u", str(uid), "-g", cfg.group, "-m", "-d", str(home),
+                    *subids.useradd_args(block),
+                    "-s", "/bin/bash", "-c", f"Fleetix principal {name}", name)
+        self.registry.record(
+            name, uid,
             principal_id=self.principal_id,
             agent="unarmed",
             credentials=[spec(var, name) for var, name in self.secrets],
             description=self.description,
             notes=self.notes,
-            uid_min=cfg.uid_min,
-            uid_max=cfg.uid_max,
+            scratch=self.scratch,
         )
-        self.emit(f"allocated uid {uid} (never reused; next_uid is now {uid + 1})")
+        self.emit(f"uid {uid}, subordinate ids {block.start}–{block.end}"
+                  + (" (scratch)" if self.scratch else ""))
 
-        # No colon in the comment: useradd rejects it.
-        sysops.sudo("useradd", "-u", str(uid), "-g", cfg.group, "-m", "-d", str(home),
-                    "-s", "/bin/bash", "-c", f"Fleetix principal {name}", name)
         # Its own group, and the home set-gid to it: anything an operator writes
         # into the home is then usable by the principal without a chown, which is
         # the one thing no amount of group membership can grant.
@@ -423,6 +466,12 @@ def rename(config: Config, registry: Registry, name: str, new: str,
 
     sysops.sudo("usermod", "-l", new, "-d", f"/home/{new}", "-m", name)
     sysops.sudo("groupmod", "-n", own_group(new), own_group(name), check=False)
+    # usermod -l leaves the subordinate id blocks under the old name, and a block
+    # nobody owns is one useradd may hand to someone else.
+    for path in (subids.SUBUID, subids.SUBGID):
+        text = sysops.read_privileged(path, max_bytes=1 << 20) or ""
+        if any(b.owner == name for b in subids.parse(text)):
+            sysops.write_privileged(path, subids.renamed(text, name, new), "root:root", "0644")
     old_state = config.state_dir / name
     if old_state.is_dir():
         sysops.sudo("mv", str(old_state), str(config.state_dir / new), check=False)
@@ -540,19 +589,17 @@ def retire(
     when: date | None = None,
     emit: Emit = _noop,
 ) -> Principal:
-    """Stop a principal and close its row. The uid is not freed — there is no
-    flag that will. See docs/uid-policy.md."""
+    """Stop a principal and close its row. The uid stays held until a purge; a
+    scratch principal is purged here and then."""
     person = registry.get(name)
-    if person is None:
+    if person is None or person.purged:
         raise sysops.Denied(f"no such principal in the registry: {name}")
 
     if sysops.uid_of(name) is not None:
-        sysops.as_user(name, "systemctl", "--user", "disable", "--now", UNIT)
-        sysops.sudo("loginctl", "disable-linger", name, check=False)
-        sysops.sudo("loginctl", "terminate-user", name, check=False)
-        emit(f"stopped {name} (uid {person.uid})")
-
-        if purge_home:
+        stop(name, emit)
+        if person.scratch:
+            pass  # purge below removes the account
+        elif purge_home:
             if not sysops.await_no_processes(name):
                 emit(f"!! something is still running as {name}; not removing the home")
             else:
@@ -562,16 +609,330 @@ def retire(
                 # meant to be the record.
                 result = sysops.sudo("userdel", "-r", name, check=False)
                 if result.ok:
-                    emit(f"removed /home/{name} — but not what {name} wrote to shared "
-                         f"paths, a git object store, /tmp or /run. Those keep owner "
-                         f"{person.uid} with no passwd entry, which is exactly why "
-                         f"{person.uid} must never be reallocated.")
+                    emit(f"removed /home/{name}. Anything it wrote elsewhere still "
+                         f"carries uid {person.uid}; `fleetix purge {name}` finds it.")
                 else:
                     emit(f"!! userdel failed, the home is still there: "
                          f"{result.err or result.out}")
         else:
-            emit("account left in place (pass --purge-home to remove it); the unit is off")
+            emit("account left in place; the unit is off. "
+                 f"`fleetix purge {name}` removes it and frees uid {person.uid}.")
 
     retired = registry.retire(name, when=when)
-    emit(f"valid_to {retired.valid_to}; uid {retired.uid} kept, forever")
+    emit(f"valid_to {retired.valid_to}; uid {retired.uid} held until purged")
+    if person.scratch:
+        return purge(config, registry, name, leftovers="delete", when=when, emit=emit)
     return retired
+
+
+def stop(name: str, emit: Emit = _noop) -> None:
+    """Disable the unit, end the user manager, and stop lingering."""
+    sysops.as_user(name, "systemctl", "--user", "disable", "--now", UNIT)
+    sysops.sudo("loginctl", "disable-linger", name, check=False)
+    sysops.sudo("loginctl", "terminate-user", name, check=False)
+    emit(f"stopped {name}")
+
+
+#: What purge may do with a file the principal left outside its home.
+LEFTOVERS = ("refuse", "delete", "chown")
+
+
+def purge(
+    config: Config,
+    registry: Registry,
+    name: str,
+    leftovers: str = "refuse",
+    chown_to: str | None = None,
+    when: date | None = None,
+    emit: Emit = _noop,
+) -> Principal:
+    """Remove everything that carries a retired principal's ids, then free its uid.
+
+    The account, home, mail spool, crontab, its own group, its subordinate id
+    blocks, its fleetix state, and ACL entries naming it go unasked. Files it left
+    elsewhere — owned by its uid, its group or any id in its blocks — are deleted
+    from scratch space; anywhere else they stop the purge unless `leftovers` says
+    to delete them or re-own them (`chown_to`, e.g. "payne:fleet-ops"), because
+    an agent's output in /data may be the work it was for. Safe to run again: a
+    purge that stopped picks up where it was.
+    """
+    if leftovers not in LEFTOVERS:
+        raise sysops.Denied(f"leftovers must be one of {', '.join(LEFTOVERS)}")
+    if leftovers == "chown" and not chown_to:
+        raise sysops.Denied("re-owning leftovers needs an owner (user:group)")
+    person = registry.get(name)
+    if person is None:
+        raise sysops.Denied(f"no such principal in the registry: {name}")
+    if person.purged:
+        raise sysops.Denied(f"{name} was already purged on {person.purged}")
+    if person.active:
+        raise sysops.Denied(f"{name} is not retired; retire it first")
+
+    uid = person.uid
+    own = own_group(name)
+    gid = sysops.gid_of(own)
+    blocks = [b for path in (subids.SUBUID, subids.SUBGID)
+              for b in subids.read(path) if b.owner == name]
+    account = sysops.name_of(uid)
+    if account is not None and account != name:
+        raise sysops.Denied(f"uid {uid} belongs to {account!r} on this machine, not {name}")
+
+    # Stop it, then look, and only then remove anything: a purge that refuses
+    # must leave every id where it was, or the next attempt can't search for it.
+    if account is not None:
+        stop(name, emit)
+        sysops.sudo("pkill", "-KILL", "-u", str(uid), check=False)
+        if not sysops.await_no_processes(name):
+            raise sysops.Denied(f"something is still running as {name}; not purging")
+    # Its journal file goes to whoever holds the uid next, readable by them: close
+    # it, so the next holder's lines start in a new file.
+    sysops.sudo("journalctl", "--rotate", check=False)
+
+    ids = Ids(uid=uid, gid=gid, blocks=sorted({(b.start, b.end) for b in blocks}))
+    home = home_of(name)
+    found = [f for f in scan(config, ids, skip=[str(home)]) if f.path != home]
+    owned = [f for f in found if f.owned]
+    scratch = [f for f in owned if f.in_any(config.scan_scratch)]
+    kept = [f for f in owned if f not in scratch]
+    if kept and leftovers == "refuse":
+        shown = "\n  ".join(f"{f.path}  ({f.why})" for f in kept[:20])
+        more = f"\n  … and {len(kept) - 20} more" if len(kept) > 20 else ""
+        raise sysops.Denied(
+            f"{name} left {len(kept)} file(s) outside its home; nothing was removed "
+            f"and uid {uid} stays held:\n  {shown}{more}\n"
+            "Pass --delete-leftovers or --chown-leftovers USER:GROUP, or move them first."
+        )
+
+    if account is not None:
+        sysops.sudo("crontab", "-r", "-u", name, check=False)
+        result = sysops.sudo("userdel", "-r", name, check=False)
+        # 12 is "could not remove the home": the account is gone, the home is
+        # dealt with below. Anything that leaves the account is a failure.
+        if not result.ok and sysops.name_of(uid) is not None:
+            raise sysops.Denied(f"userdel {name} failed: {result.err or result.out}")
+        emit(f"removed the account and /home/{name}")
+    if sysops.stat_privileged(home) is not None:
+        sysops.sudo("rm", "-rf", "--one-file-system", str(home), check=False)
+    for path in (subids.SUBUID, subids.SUBGID):
+        text = sysops.read_privileged(path, max_bytes=1 << 20) or ""
+        if any(b.owner == name for b in subids.parse(text)):
+            sysops.write_privileged(path, subids.without(text, name), "root:root", "0644")
+    if blocks:
+        emit("released subordinate ids " + ", ".join(f"{a}–{b}" for a, b in ids.blocks))
+    if gid is not None:
+        sysops.sudo("groupdel", own, check=False)
+        emit(f"removed group {own} ({gid})")
+    sysops.sudo("rm", "-rf", "--one-file-system", str(config.state_dir / name), check=False)
+
+    acls = [f for f in found if f.acl]
+    for leftover in acls:
+        sysops.sudo("setfacl", *leftover.acl_removals(), str(leftover.path), check=False)
+    if acls:
+        emit(f"removed {len(acls)} ACL entr{'y' if len(acls) == 1 else 'ies'} naming it")
+    for leftover in _deepest_first(scratch):
+        sysops.sudo("rm", "-rf", "--one-file-system", str(leftover.path), check=False)
+    if scratch:
+        emit(f"deleted {len(scratch)} file(s) it left in scratch space")
+    if kept and leftovers == "delete":
+        for leftover in _deepest_first(kept):
+            sysops.sudo("rm", "-rf", "--one-file-system", str(leftover.path), check=False)
+        emit(f"deleted {len(kept)} file(s) it left elsewhere")
+    elif kept:
+        for leftover in kept:
+            sysops.sudo("chown", "-h", str(chown_to), str(leftover.path), check=False)
+        emit(f"re-owned {len(kept)} file(s) it left elsewhere to {chown_to}")
+
+    # Only what was found needs checking again: the disks were just searched, and a
+    # second full search doubled a purge's time for nothing it could find.
+    remaining = [f for f in recheck([f.path for f in found], ids) if f.owned or f.acl]
+    if remaining:
+        raise sysops.Denied(
+            f"still carrying {name}'s ids after cleanup: "
+            + ", ".join(str(f.path) for f in remaining[:10])
+        )
+    purged = registry.purge(name, when=when)
+    free = "now" if person.scratch else f"after {config.quarantine_days} days"
+    emit(f"purged: nothing on the machine carries uid {uid}; it is free {free}")
+    return purged
+
+
+@dataclass(frozen=True)
+class Ids:
+    uid: int
+    gid: int | None
+    #: Subordinate id ranges (first, last), for uid and gid alike.
+    blocks: list[tuple[int, int]]
+
+    def uids(self) -> list[tuple[int, int]]:
+        """Ranges a file's owner may not fall in."""
+        return [(self.uid, self.uid), *self.blocks]
+
+    def gids(self) -> list[tuple[int, int]]:
+        """Ranges a file's group may not fall in. Not the uid: a group can have
+        that number and belong to someone else."""
+        return ([(self.gid, self.gid)] if self.gid is not None else []) + list(self.blocks)
+
+
+@dataclass(frozen=True)
+class Leftover:
+    path: Path
+    owned: bool = False
+    #: ACL entries naming its ids, as getfacl prints them ("user:40012:rwx").
+    acl: tuple[str, ...] = ()
+    #: What matched, for a person reading a refusal: "uid 40009", "gid 584788".
+    why: str = ""
+
+    def in_any(self, roots: list[str]) -> bool:
+        return any(self.path == Path(r) or Path(r) in self.path.parents for r in roots)
+
+    def acl_removals(self) -> list[str]:
+        """setfacl arguments removing each entry; `default:` names the default ACL
+        per entry (a bare -d would apply to every entry in the call)."""
+        out = []
+        for entry in self.acl:
+            out += ["-x", entry.rsplit(":", 1)[0]]
+        return out
+
+
+def _deepest_first(items: list[Leftover]) -> list[Leftover]:
+    return sorted(items, key=lambda f: len(f.path.parts), reverse=True)
+
+
+def _prune(config: Config, skip: list[str] | None = None) -> list[str]:
+    prune: list[str] = []
+    for path in [*config.scan_prune, *(skip or [])]:
+        prune += (["-o"] if prune else []) + ["-path", path]
+    return ["(", *prune, ")", "-prune", "-o"]
+
+
+def find_args(config: Config, root: str, ids: Ids, skip: list[str] | None = None) -> list[str]:
+    """`find` over one filesystem for anything owned by these ids, printing
+    "uid gid path" so a match can be judged (see `owned_by`)."""
+    tests: list[str] = []
+    for kind, ranges in (("uid", ids.uids()), ("gid", ids.gids())):
+        for low, high in ranges:
+            test = ([f"-{kind}", str(low)] if low == high
+                    else [f"-{kind}", f"+{low - 1}", f"-{kind}", f"-{high + 1}"])
+            tests += (["-o"] if tests else []) + ["("] + test + [")"]
+    return ["find", root, "-xdev", *_prune(config, skip), "(", *tests, ")",
+            "-printf", "%U %G %p\\0"]
+
+
+def owned_by(ids: Ids, uid: int, gid: int, known_uids: set[int],
+             known_gids: set[int]) -> str:
+    """Why a file is the principal's, or "" if it isn't.
+
+    Its uid and its own group always count. An id inside a subordinate block
+    counts only if no account or group has that number: useradd's old blocks
+    came from a window that also holds system ids (snapd's snap_daemon is
+    584788), and a file of theirs is not the principal's.
+    """
+    if uid == ids.uid:
+        return f"uid {uid}"
+    if ids.gid is not None and gid == ids.gid:
+        return f"gid {gid}"
+    for low, high in ids.blocks:
+        if low <= uid <= high and uid not in known_uids:
+            return f"uid {uid}, in its block"
+        if low <= gid <= high and gid not in known_gids:
+            return f"gid {gid}, in its block"
+    return ""
+
+
+def acl_command(config: Config, root: str, skip: list[str] | None = None) -> list[str]:
+    """Every file under one filesystem with an extended ACL, as getfacl prints it.
+
+    `getfacl -R` can't skip a directory, so `find` walks (with the same prunes)
+    and getfacl reads; `-s` prints only files whose ACL is more than their mode.
+    """
+    walk = shlex.join(["find", root, "-xdev", *_prune(config, skip), "-print0"])
+    return ["sh", "-c", f"{walk} | xargs -0 -r getfacl -n -s -p -- 2>/dev/null"]
+
+
+def acl_entries(text: str, ids: Ids) -> dict[Path, tuple[str, ...]]:
+    """From `getfacl -R -n -s -p` output: each file's entries naming these ids."""
+    def ours(kind: str, number: str) -> bool:
+        ranges = ids.uids() if kind == "user" else ids.gids()
+        return number.isdigit() and any(lo <= int(number) <= hi for lo, hi in ranges)
+
+    found: dict[Path, list[str]] = {}
+    current: Path | None = None
+    for line in text.splitlines():
+        if line.startswith("# file: "):
+            current = Path(line[len("# file: "):])
+            continue
+        parts = line.split(":")
+        if current is None or len(parts) < 3:
+            continue
+        kind = parts[1] if parts[0] == "default" else parts[0]
+        qualifier = parts[2] if parts[0] == "default" else parts[1]
+        if kind in ("user", "group") and ours(kind, qualifier):
+            found.setdefault(current, []).append(line.strip())
+    return {path: tuple(entries) for path, entries in found.items()}
+
+
+def _acl_stream(command: list[str], ids: Ids) -> dict[Path, tuple[str, ...]]:
+    """Run a getfacl pipeline and keep only entries naming these ids, as it streams.
+
+    Its output is every ACL under a filesystem — on this box, 1.4 GB held in
+    memory when it was read whole.
+    """
+    proc = subprocess.Popen(["sudo", *command], stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+    found: dict[Path, tuple[str, ...]] = {}
+    chunk: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if line.startswith("# file: ") and chunk:
+            found.update(acl_entries("".join(chunk), ids))
+            chunk = []
+        chunk.append(line)
+    found.update(acl_entries("".join(chunk), ids))
+    proc.wait()
+    return found
+
+
+def scan(config: Config, ids: Ids, skip: list[str] | None = None) -> list[Leftover]:
+    """Everything under the scan roots that carries these ids, by owner or ACL."""
+    known_uids = {e.pw_uid for e in pwd.getpwall()}
+    known_gids = {g.gr_gid for g in grp.getgrall()}
+    owned: dict[Path, str] = {}
+    acl: dict[Path, tuple[str, ...]] = {}
+    pruned = [*config.scan_prune, *(skip or [])]
+    for root in config.scan_roots:
+        if not Path(root).exists():
+            continue
+        result = sysops.sudo(*find_args(config, root, ids, skip), check=False)
+        for record in result.out.split("\0"):
+            parts = record.split(" ", 2)
+            if len(parts) != 3:
+                continue
+            why = owned_by(ids, int(parts[0]), int(parts[1]), known_uids, known_gids)
+            if why:
+                owned[Path(parts[2])] = why
+        command = acl_command(config, root, skip)
+        for path, entries in _acl_stream(command, ids).items():
+            if not any(path == Path(p) or Path(p) in path.parents for p in pruned):
+                acl[path] = entries
+    paths = sorted(set(owned) | set(acl))
+    return [Leftover(p, owned=p in owned, acl=acl.get(p, ()),
+                     why=owned.get(p) or "ACL " + ", ".join(acl.get(p, ())))
+            for p in paths]
+
+
+def recheck(paths: list[Path], ids: Ids) -> list[Leftover]:
+    """The same questions as `scan`, asked of these paths only."""
+    out = []
+    for path in paths:
+        if not sysops.sudo("test", "-e", str(path), check=False).ok and not \
+                sysops.sudo("test", "-L", str(path), check=False).ok:
+            continue
+        stat = sysops.sudo("stat", "-c", "%u %g", str(path), check=False)
+        owner, group = (int(x) for x in stat.out.split()) if stat.ok else (-1, -1)
+        owned = bool(owned_by(ids, owner, group, {e.pw_uid for e in pwd.getpwall()},
+                              {g.gr_gid for g in grp.getgrall()}))
+        facl = sysops.sudo("getfacl", "-n", "-s", "-p", "--", str(path), check=False)
+        entries = acl_entries(facl.out, ids).get(path, ())
+        if owned or entries:
+            out.append(Leftover(path, owned=owned, acl=entries))
+    return out

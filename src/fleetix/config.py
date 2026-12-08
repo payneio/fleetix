@@ -56,6 +56,29 @@ class Config:
     ops_principals: list[str] = field(default_factory=list)
     uid_min: int = 40000
     uid_max: int = 40999
+    #: Where principals' subordinate id blocks start (/etc/subuid, /etc/subgid;
+    #: what rootless containers map into). A principal's block is derived from
+    #: its uid — subid_base + (uid - uid_min) * subid_count — so it can't collide
+    #: and comes back with the uid. Above incus's root range (1,000,000 for a
+    #: billion): login.defs' own window sat under it and ran out at 13 blocks.
+    subid_base: int = 1_001_000_000
+    subid_count: int = 65536
+    #: Days a purged uid waits before it is handed out again (a scratch
+    #: principal's waits none).
+    quarantine_days: int = 30
+    #: Where `purge` looks for anything a principal left behind. Each is searched
+    #: on its own filesystem (-xdev).
+    scan_roots: list[str] = field(default_factory=lambda: [
+        "/", "/data", "/storage", "/tmp", "/dev/shm", "/run"])
+    #: Not searched: places no principal can write (the operator's home is
+    #: denied to them, and doctor re-tests that), kernel trees, and container
+    #: storage, whose files belong to container id maps rather than principals.
+    scan_prune: list[str] = field(default_factory=lambda: [
+        "/proc", "/sys", "/home/payne", "/var/lib/incus", "/var/lib/docker",
+        "/var/lib/containers", "/var/lib/snapd", "/snap", "/nix/store"])
+    #: Where a leftover is deleted without asking: scratch space only.
+    scan_scratch: list[str] = field(default_factory=lambda: [
+        "/tmp", "/var/tmp", "/dev/shm", "/run"])
     #: How long systemd waits before starting `~/agent` again after it exits.
     #: Small by default: the agent is expected to keep running, so an exit is a
     #: fault rather than a schedule. An operator who wants the restart to *be*

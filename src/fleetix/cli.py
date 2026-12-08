@@ -21,7 +21,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import typer
@@ -224,7 +224,7 @@ def show(name: str) -> None:
 
     console.print("\n[bold]journal[/bold]   [dim]journalctl _UID="
                   f"{person.uid} — written by journald, not by the agent[/dim]")
-    result = sysops.journal(person.uid, lines=10)
+    result = sysops.journal(person.uid, lines=10, since=person.valid_from)
     for line in (result.out or "(nothing)").splitlines():
         console.print(f"  [dim]{line}[/dim]")
 
@@ -243,8 +243,9 @@ def logs(
     registry = _registry(config)
     person = _principal_or_exit(registry, name)
     if follow:
-        sysops.journal(person.uid, lines=lines, follow=True)  # replaces this process
-    result = sysops.journal(person.uid, lines=lines)
+        sysops.journal(person.uid, lines=lines, follow=True,  # replaces this process
+                       since=person.valid_from)
+    result = sysops.journal(person.uid, lines=lines, since=person.valid_from)
     console.print(result.out or "(nothing)", highlight=False)
 
 
@@ -286,6 +287,9 @@ def _print_checks(checks) -> None:
 
 # -------------------------------------------------------------- lifecycle
 
+#: A purge searches the disks; on this box that takes minutes, not seconds.
+PURGE_TIMEOUT = 1800.0
+
 
 def provision_(
     name: str = typer.Argument(..., help="the principal's name"),
@@ -303,6 +307,10 @@ def provision_(
     notes: str = typer.Option(None, "--notes", help="the longer story, shown by `show`"),
     plan: bool = typer.Option(False, "--plan", help="print the steps and change nothing"),
     force: bool = typer.Option(False, "--force", help="proceed despite warnings"),
+    scratch: bool = typer.Option(
+        False, "--scratch",
+        help="a throwaway, for trying something: retiring it purges it and frees its uid",
+    ),
 ) -> None:
     """Give a principal a uid, a home, a credential and a user manager.
 
@@ -320,7 +328,7 @@ def provision_(
     worker = provision.Provisioner(
         config=config, registry=registry, name=name, secrets=secrets,
         principal_id=principal_id, restart_sec=restart_sec,
-        description=description, notes=notes, emit=_say,
+        description=description, notes=notes, scratch=scratch, emit=_say,
     )
 
     if not plan and not ops.am_root():
@@ -328,7 +336,7 @@ def provision_(
         reply = _privileged({
             "verb": "provision", "name": name, "description": description,
             "principal_id": principal_id, "restart_sec": restart_sec,
-            "secrets": list(secret),
+            "secrets": list(secret), "scratch": scratch,
         }, lambda: {"ok": True})
         console.print(f"\n[green]{name} is a principal (uid {reply.get('uid')}), "
                       "and unarmed.[/green]")
@@ -368,15 +376,16 @@ def retire(
     purge_home: bool = typer.Option(False, "--purge-home", help="remove /home/<name> too"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
-    """Retire a principal. The uid is kept forever — there is no flag that frees it."""
+    """Retire a principal: stop it and close its row. Its uid stays held until
+    `fleetix purge`; a --scratch principal is purged on the spot."""
     config = _config()
     registry = _registry(config)
     person = _principal_or_exit(registry, name)
     if not yes:
         console.print(f"Retire [bold]{person.name}[/bold] (uid {person.uid})"
                       + (" and delete its home" if purge_home else "") + "?")
-        console.print("[dim]The uid is never freed and never reused: journal entries and "
-                      "files it left behind keep that number.[/dim]")
+        console.print("[dim]The uid stays held until `fleetix purge` removes everything "
+                      "that carries it.[/dim]")
         typer.confirm("Continue", abort=True)
     def direct() -> dict:
         try:
@@ -387,11 +396,79 @@ def retire(
             raise typer.Exit(1)
         return {"ok": True, "valid_to": str(retired.valid_to)}
 
-    reply = _privileged({"verb": "retire", "name": name, "purge_home": purge_home}, direct)
+    reply = _privileged({"verb": "retire", "name": name, "purge_home": purge_home}, direct,
+                        timeout=PURGE_TIMEOUT if person.scratch else ops.TIMEOUT)
     console.print(f"\n[green]{name} retired {reply.get('valid_to')}.[/green]")
     console.print("[dim]The principal is retired. Its docket credential, any "
                   "wild-life token and any shared secret it held are still live — "
                   "those are revoked where they were issued.[/dim]")
+
+
+@app.command()
+def purge(
+    name: str,
+    delete_leftovers: bool = typer.Option(
+        False, "--delete-leftovers", help="delete files it left outside its home"),
+    chown_leftovers: str = typer.Option(
+        None, "--chown-leftovers", metavar="USER:GROUP",
+        help="give files it left outside its home to someone else"),
+    yes: bool = typer.Option(False, "--yes", "-y"),
+) -> None:
+    """Remove everything that carries a retired principal's ids, and free its uid.
+
+    Account, home, crontab, its group, its subordinate ids, its state and ACL
+    entries naming it go. Files it left in scratch space are deleted; files it
+    left anywhere else stop the purge (and are listed) unless you say what to do
+    with them. The uid can be given out again after the quarantine.
+    """
+    config = _config()
+    registry = _registry(config)
+    person = _principal_or_exit(registry, name)
+    if delete_leftovers and chown_leftovers:
+        console.print("[red]one of --delete-leftovers or --chown-leftovers[/red]")
+        raise typer.Exit(1)
+    leftovers = "delete" if delete_leftovers else "chown" if chown_leftovers else "refuse"
+    if not yes:
+        console.print(f"Purge [bold]{person.name}[/bold] (uid {person.uid}): delete its "
+                      f"account and home{' and its leftover files' if delete_leftovers else ''}?")
+        typer.confirm("Continue", abort=True)
+
+    def direct() -> dict:
+        try:
+            purged = provision.purge(config, registry, name, leftovers=leftovers,
+                                     chown_to=chown_leftovers, emit=_say)
+        except (PolicyError, sysops.Denied) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        return {"ok": True, "purged": str(purged.purged)}
+
+    reply = _privileged({"verb": "purge", "name": name, "leftovers": leftovers,
+                         "chown_to": chown_leftovers}, direct, timeout=PURGE_TIMEOUT)
+    console.print(f"\n[green]{name} purged {reply.get('purged')}.[/green]")
+
+
+@app.command()
+def who(
+    uid: int,
+    at: str = typer.Option(None, "--at", help="a date (YYYY-MM-DD): who held it then"),
+) -> None:
+    """Who has held a uid, and when — how to read a journal line or a file owner
+    once uids are reused."""
+    config = _config()
+    registry = _registry(config)
+    holders = registry.holders(uid)
+    if not holders:
+        console.print(f"uid {uid} has never been a fleetix principal")
+        raise typer.Exit(1)
+    if at:
+        held = registry.holder_at(uid, date.fromisoformat(at))
+        console.print(held.name if held else f"nobody held uid {uid} on {at}")
+        return
+    for p in holders:
+        state = ("purged " + str(p.purged)) if p.purged else (
+            "retired" if p.valid_to else "active")
+        console.print(f"{p.name:16} {p.valid_from} → {p.valid_to or 'open'}   {state}"
+                      + ("   scratch" if p.scratch else ""))
 
 
 @app.command()
@@ -415,12 +492,12 @@ def resume(name: str) -> None:
     _unit(name, "enable", now=True)
 
 
-def _privileged(request: dict, direct) -> dict:
+def _privileged(request: dict, direct, timeout: float = ops.TIMEOUT) -> dict:
     """Do it, or ask fleetixd to. The caller never has to know which."""
     if ops.am_root():
         return direct()
     try:
-        reply = ops.ask(request)
+        reply = ops.ask(request, timeout=timeout)
     except ops.Unreachable as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)

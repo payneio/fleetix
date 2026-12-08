@@ -14,4 +14,5 @@ ExecStart=@FLEETIXD@ serve-one
 # be a way to make this run an arbitrary command as root.
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 UnsetEnvironment=FLEETIX_SECRET_COMMAND FLEETIX_MACHINE_CONFIG FLEETIX_REGISTRY_PATH XDG_CONFIG_HOME
-TimeoutStartSec=300
+# A purge searches the disks for what a principal left behind: minutes here.
+TimeoutStartSec=1800

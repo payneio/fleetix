@@ -1,9 +1,9 @@
 """The uid policy, as tests rather than as a paragraph.
 
-`docs/uid-policy.md` says uids are allocated monotonically and never reused, and
-that retirement keeps the row. Those three sentences are the whole audit argument
-— if `journalctl _UID=40001` can ever mean two different principals, the evidence
-stops being evidence. So they are tested here, not trusted.
+`docs/uid-policy.md` says a uid is held from allocation until a verified purge,
+reused only after a quarantine, and that rows are never deleted — so who held a
+uid on any day can always be answered. That is the whole audit argument, so it is
+tested here, not trusted.
 """
 
 from datetime import date
@@ -61,7 +61,7 @@ def test_a_uid_held_by_a_row_is_never_handed_out_again(blank):
     blank.allocate("researcher")
     blank.retire("researcher")
     blank.data["next_uid"] = 40001  # somebody edits the file backwards
-    with pytest.raises(PolicyError, match="never reused"):
+    with pytest.raises(PolicyError, match="held by an unpurged row"):
         blank.allocate("successor")
 
 
@@ -168,7 +168,7 @@ def test_a_name_is_not_reused_either(blank):
     blank.allocate("planner")
     blank.retire("planner")
     blank.allocate("coder")
-    with pytest.raises(PolicyError, match="not reused"):
+    with pytest.raises(PolicyError, match="reused only after"):
         blank.rename("coder", "planner")
 
 
@@ -177,3 +177,79 @@ def test_renaming_onto_a_live_name_is_refused(blank):
     blank.allocate("coder")
     with pytest.raises(PolicyError):
         blank.rename("coder", "planner")
+
+
+# ------------------------------------------------------------- purge and reuse
+
+
+def test_a_retired_uid_is_not_free_until_purged(blank):
+    blank.allocate("researcher")
+    blank.retire("researcher")
+    assert blank.free_uids(quarantine_days=0) == []
+    assert blank.allocate("coder") == 40002
+
+
+def test_purging_needs_retirement_first(blank):
+    blank.allocate("researcher")
+    with pytest.raises(PolicyError, match="not retired"):
+        blank.purge("researcher")
+
+
+def test_a_purged_uid_waits_out_the_quarantine(blank):
+    blank.allocate("researcher", when=date(2026, 1, 1))
+    blank.retire("researcher", when=date(2026, 1, 2))
+    blank.purge("researcher", when=date(2026, 1, 3))
+    assert blank.free_uids(30, today=date(2026, 1, 20)) == []
+    assert blank.free_uids(30, today=date(2026, 2, 2)) == [40001]
+    assert blank.allocate("coder", quarantine_days=30, when=date(2026, 2, 2)) == 40001
+    assert blank.next_uid == 40002          # the high-water mark does not move back
+
+
+def test_a_scratch_uid_is_free_at_once(blank):
+    blank.allocate("probe", scratch=True, when=date(2026, 1, 1))
+    blank.retire("probe", when=date(2026, 1, 1))
+    blank.purge("probe", when=date(2026, 1, 1))
+    assert blank.candidate(today=date(2026, 1, 1)) == 40001
+
+
+def test_the_lowest_free_uid_is_taken_first(blank):
+    for name in ("a", "b", "c"):
+        blank.allocate(name, scratch=True)
+    for name in ("c", "a"):
+        blank.retire(name)
+        blank.purge(name)
+    assert blank.free_uids() == [40001, 40003]
+    assert blank.allocate("d") == 40001
+
+
+def test_who_held_a_uid_is_answered_by_date(blank):
+    blank.allocate("probe", scratch=True, when=date(2026, 1, 1))
+    blank.retire("probe", when=date(2026, 1, 5))
+    blank.purge("probe", when=date(2026, 1, 5))
+    blank.allocate("finance", when=date(2026, 1, 6))
+    assert [p.name for p in blank.holders(40001)] == ["probe", "finance"]
+    assert blank.holder_at(40001, date(2026, 1, 3)).name == "probe"
+    assert blank.holder_at(40001, date(2026, 1, 9)).name == "finance"
+    assert blank.get("finance").uid == 40001
+
+
+def test_a_purged_name_can_be_given_again(blank):
+    blank.allocate("finance", scratch=True)
+    blank.retire("finance")
+    blank.purge("finance")
+    blank.allocate("finance")
+    assert blank.get("finance").active
+    assert len(blank.holders(40001)) == 2
+
+
+def test_record_refuses_a_held_uid(blank):
+    blank.allocate("researcher")
+    with pytest.raises(PolicyError, match="held"):
+        blank.record("other", 40001)
+
+
+def test_a_failed_provision_records_nothing(blank):
+    """candidate() only names a uid; nothing is written until record()."""
+    uid = blank.candidate()
+    assert Registry.load(blank.path).allocated_uids() == set()
+    assert blank.candidate() == uid

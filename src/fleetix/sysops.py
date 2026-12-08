@@ -16,6 +16,7 @@ adds detail. A shell that cannot use `sudo` at all — an agent's sandbox, with
 from __future__ import annotations
 
 import functools
+import grp
 import os
 import pwd
 import shutil
@@ -134,6 +135,11 @@ def process_groups(pid: int) -> set[int] | None:
     except (OSError, ValueError):
         return None
     return None
+
+
+def groups_named(prefix: str) -> list[str]:
+    """Every group whose name starts with this prefix."""
+    return sorted(g.gr_name for g in grp.getgrall() if g.gr_name.startswith(prefix))
 
 
 def gid_of(group: str) -> int | None:
@@ -448,7 +454,7 @@ def linger_enabled(name: str) -> bool:
     return Path(f"/var/lib/systemd/linger/{name}").exists()
 
 
-def last_journal_time(uid: int) -> float | None:
+def last_journal_time(uid: int, since: str | None = None) -> float | None:
     """When this uid last said anything, from journald.
 
     A more durable "last run" than systemd's own record: unit state lives in the
@@ -456,7 +462,8 @@ def last_journal_time(uid: int) -> float | None:
     lets systemd forget it ran at all. The journal does not forget, which is the
     whole reason the audit argument rests on it.
     """
-    result = run("journalctl", f"_UID={uid}", "-n", "1", "-o", "short-unix", "--no-pager")
+    result = run("journalctl", f"_UID={uid}", *(["--since", since] if since else []),
+                 "-n", "1", "-o", "short-unix", "--no-pager")
     if not result.ok or not result.out:
         return None
     stamp = result.out.split(None, 1)[0]
@@ -466,9 +473,12 @@ def last_journal_time(uid: int) -> float | None:
         return None
 
 
-def journal(uid: int, lines: int = 10, follow: bool = False) -> Result | int:
-    """The journal for a uid. Following replaces this process — it is a tail."""
-    args = ["journalctl", f"_UID={uid}", "-n", str(lines), "--no-pager"]
+def journal(uid: int, lines: int = 10, follow: bool = False,
+            since: str | None = None) -> Result | int:
+    """The journal for a uid, from `since` (a principal's valid_from: a reused uid
+    has an earlier holder's lines before that). Following replaces this process."""
+    args = ["journalctl", f"_UID={uid}", *(["--since", since] if since else []),
+            "-n", str(lines), "--no-pager"]
     if follow:
         journalctl = shutil.which("journalctl") or "/usr/bin/journalctl"
         os.execv(journalctl, [journalctl, *args[1:], "-f"])

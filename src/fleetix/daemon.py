@@ -154,7 +154,7 @@ def _unit(name: str, verb: str, now: bool = False) -> dict[str, Any]:
 def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
     verb = request.get("verb")
     if verb not in ("provision", "secrets", "pause", "resume", "restart", "retire",
-                    "doctor", "describe", "rename"):
+                    "purge", "doctor", "describe", "rename"):
         raise Refused("unknown verb")
 
     if verb == "doctor":
@@ -181,6 +181,7 @@ def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
             description=_description(request),
             notes=None,
             restart_sec=request.get("restart_sec"),
+            scratch=bool(request.get("scratch")),
             emit=said.append,
         )
         person = worker.run()
@@ -220,6 +221,18 @@ def serve(request: dict, caller: Caller, config: Config) -> dict[str, Any]:
             purge_home=bool(request.get("purge_home")), emit=said.append,
         )
         return {"ok": True, "name": name, "valid_to": str(retired.valid_to), "said": said}
+
+    if verb == "purge":
+        chown_to = request.get("chown_to")
+        if chown_to is not None and (not isinstance(chown_to, str)
+                                     or not re.fullmatch(r"[a-z_][a-z0-9_-]*(:[a-z_][a-z0-9_-]*)?",
+                                                         chown_to)):
+            raise Refused("invalid chown_to")
+        purged = provision.purge(
+            config, registry, name, leftovers=str(request.get("leftovers") or "refuse"),
+            chown_to=chown_to, emit=said.append,
+        )
+        return {"ok": True, "name": name, "purged": str(purged.purged), "said": said}
 
     if registry.get(name) is None:
         raise Refused(f"no such principal: {name}")
