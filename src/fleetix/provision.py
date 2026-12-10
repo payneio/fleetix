@@ -690,7 +690,9 @@ def purge(
 
     ids = Ids(uid=uid, gid=gid, blocks=sorted({(b.start, b.end) for b in blocks}))
     home = home_of(name)
-    found = [f for f in scan(config, ids, skip=[str(home)]) if f.path != home]
+    # Its home and its fleetix state are removed below whatever is found in them.
+    mine = [home, config.state_dir / name]
+    found = [f for f in scan(config, ids, skip=[str(p) for p in mine]) if f.path not in mine]
     owned = [f for f in found if f.owned]
     scratch = [f for f in owned if f.in_any(config.scan_scratch)]
     kept = [f for f in owned if f not in scratch]
